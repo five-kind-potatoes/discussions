@@ -63,10 +63,10 @@ function render({ rows, total, unparsed }, now = new Date()) {
     MARKER,
     "### 💰 지각비 정산 현황",
     "",
-    "| 이름 | 건수 | 금액 |",
-    "| --- | ---: | ---: |",
-    ...rows.map((r) => `| ${r.name} | ${r.count}건 | ${won(r.amount)} |`),
-    `| **총계** | **${rows.reduce((s, r) => s + r.count, 0)}건** | **${won(total)}** |`,
+    "| 이름 | 금액 |",
+    "| --- | ---: |",
+    ...rows.map((r) => `| ${r.name} | ${won(r.amount)} |`),
+    `| **총계** | **${won(total)}** |`,
     "",
     `<sub>${kst} KST 기준 자동 정산임. 이 댓글은 봇이 계속 고쳐 씀. "이름: 1000원" 형식으로 적어야 정확히 집계됨.` +
       (unparsed ? ` 금액을 찾지 못한 댓글 ${unparsed}개는 제외함.` : "") +

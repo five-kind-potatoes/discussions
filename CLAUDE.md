@@ -15,7 +15,7 @@
 | 워크플로 | 하는 일 |
 | --- | --- |
 | `late-fee.yml` | #4에 댓글이 추가·수정·삭제되면 봇의 정산 댓글 1개를 고쳐 개인별 금액·총계를 갱신함 (Claude 미사용, 비용 없음) |
-| `claude-discussion.yml` | Q&A·질문 카테고리 새 글, 또는 `@claude` 멘션 댓글에 Claude가 답글을 담 |
+| `claude-discussion.yml` | Q&A·질문 카테고리 새 글, 또는 `@claude` 멘션 댓글에 Claude가 potato-helper 계정으로 답글을 담 |
 | `claude.yml` | 이슈·PR에서 `@claude` 멘션 시 문서 작성·정리 등 작업을 수행함 |
 
 ## 지각비 기록 형식

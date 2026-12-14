@@ -14,6 +14,10 @@ permissions:
   contents: read
   discussions: write
 
+env:
+  # potato-helper 앱 시크릿이 있으면 그 계정(프로필)으로 답글을 담. 없으면 github-actions 계정으로 동작함
+  HAS_HELPER_APP: ${{ secrets.HELPER_APP_CLIENT_ID != '' }}
+
 concurrency:
   group: claude-discussion-${{ github.event.discussion.number }}
   cancel-in-progress: false
@@ -82,12 +86,22 @@ jobs:
             --allowedTools "Read,Glob,Grep,WebSearch,WebFetch"
             --json-schema '{"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"]}'
 
+      - name: potato-helper 앱 토큰 발급
+        id: app-token
+        if: steps.claude.outputs.structured_output != '' && env.HAS_HELPER_APP == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.HELPER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HELPER_APP_PRIVATE_KEY }}
+          permission-discussions: write
+
       - name: 답변 게시
         if: steps.claude.outputs.structured_output != ''
         uses: actions/github-script@v9
         env:
           OUTPUT: ${{ steps.claude.outputs.structured_output }}
         with:
+          github-token: ${{ steps.app-token.outputs.token || github.token }}
           script: |
             const { reply } = JSON.parse(process.env.OUTPUT || "{}");
             if (!reply) return core.warning("답변이 비어 있어 게시하지 않음");

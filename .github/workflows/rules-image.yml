@@ -1,0 +1,106 @@
+name: 팀 규칙 그림 자동 갱신
+
+# 디스커션 #3(TEAM 목표 & RULE) 본문이 수정되면
+# 본문 규칙으로 그림을 다시 그려 #3의 potato-helper 댓글 1개를 고쳐 씀 (없으면 새로 만듦)
+# - "## N. 제목" 아래 "- 항목"이 규칙, "## 함께 할 일" 아래 "- 항목"이 오른쪽 체크리스트
+# - 그림 파일은 rules-image 브랜치에 저장함 (main은 건드리지 않음)
+on:
+  discussion:
+    types: [edited]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  discussions: write
+
+concurrency:
+  group: rules-image
+  cancel-in-progress: true
+
+env:
+  RULES_DISCUSSION: "3"
+  HAS_HELPER_APP: ${{ secrets.HELPER_APP_CLIENT_ID != '' }}
+
+jobs:
+  render:
+    if: github.event_name == 'workflow_dispatch' || github.event.discussion.number == 3
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: "#3 본문 가져오기"
+        id: body
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require("fs");
+            const { owner, repo } = context.repo;
+            const r = await github.graphql(`query($owner:String!,$repo:String!,$n:Int!){
+              repository(owner:$owner,name:$repo){ discussion(number:$n){ id body } }
+            }`, { owner, repo, n: Number(process.env.RULES_DISCUSSION) });
+            fs.writeFileSync("/tmp/rules.md", r.repository.discussion.body);
+            core.setOutput("id", r.repository.discussion.id);
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: 그림 렌더링
+        working-directory: .github/rules-image
+        run: |
+          npm init -y >/dev/null
+          npm install --no-save playwright@1
+          npx playwright install --with-deps chromium
+          node render.mjs /tmp/rules.md /tmp/rules.png
+
+      - name: rules-image 브랜치에 그림 저장
+        id: push
+        run: |
+          cd /tmp && rm -rf img && mkdir img && cd img
+          git init -q -b rules-image
+          cp /tmp/rules.png rules.png
+          git add rules.png
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qm "chore: 팀 규칙 그림 갱신 (${GITHUB_RUN_ID})"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" rules-image
+          echo "url=https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/rules-image/rules.png?v=${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: potato-helper 앱 토큰 발급
+        id: app-token
+        if: env.HAS_HELPER_APP == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.HELPER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HELPER_APP_PRIVATE_KEY }}
+          permission-discussions: write
+
+      - name: "#3 그림 댓글 갱신"
+        uses: actions/github-script@v9
+        env:
+          IMG: ${{ steps.push.outputs.url }}
+          DID: ${{ steps.body.outputs.id }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token || github.token }}
+          script: |
+            const MARKER = "<!-- rules-image -->";
+            const { owner, repo } = context.repo;
+            const kst = new Date(Date.now() + 9 * 3600e3).toISOString().replace("T", " ").slice(0, 16);
+            const body = `${MARKER}\n![팀 규칙](${process.env.IMG})\n\n<sub>${kst} KST 기준. #3 본문을 고치면 그림이 자동으로 바뀜</sub>`;
+            const r = await github.graphql(`query($owner:String!,$repo:String!,$n:Int!){
+              repository(owner:$owner,name:$repo){ discussion(number:$n){ comments(first:100){ nodes{ id body } } } }
+            }`, { owner, repo, n: Number(process.env.RULES_DISCUSSION) });
+            const existing = r.repository.discussion.comments.nodes.filter((c) => c.body.includes(MARKER)).pop();
+            const add = () => github.graphql(`mutation($id:ID!,$body:String!){
+              addDiscussionComment(input:{discussionId:$id, body:$body}){ comment{ url } } }`,
+              { id: process.env.DID, body });
+            if (!existing) return add();
+            try {
+              await github.graphql(`mutation($id:ID!,$body:String!){
+                updateDiscussionComment(input:{commentId:$id, body:$body}){ comment{ url } } }`,
+                { id: existing.id, body });
+            } catch (e) {
+              core.warning(`기존 댓글 수정 실패, 새로 작성함: ${e.message}`);
+              await add();
+            }

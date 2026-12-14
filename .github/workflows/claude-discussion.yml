@@ -1,5 +1,6 @@
 name: Claude 디스커션 응답
 
+# - 제목에 '회의록'·'코어타임'이 들어간 새 글은 회의록 피드백(개선점·빠진 것·더 알면 좋을 것)으로 자동 답변
 # - Q&A·질문 카테고리에 새 글이 올라오면 자동 답변 (카테고리명은 아래 if에서 수정)
 # - 어느 디스커션이든 댓글에 @claude 가 있으면 답변
 # claude-code-action 본체는 discussion 이벤트를 지원하지 않으므로
@@ -27,7 +28,10 @@ jobs:
     if: |
       github.event.discussion.number != 4 && (
         (github.event_name == 'discussion' &&
-          (contains(fromJSON('["Q&A","질문"]'), github.event.discussion.category.name) || contains(github.event.discussion.body, '@claude'))) ||
+          (contains(fromJSON('["Q&A","질문"]'), github.event.discussion.category.name) ||
+            contains(github.event.discussion.title, '회의록') ||
+            contains(github.event.discussion.title, '코어타임') ||
+            contains(github.event.discussion.body, '@claude'))) ||
         (github.event_name == 'discussion_comment' &&
           contains(github.event.comment.body, '@claude') &&
           github.event.comment.user.type != 'Bot')
@@ -67,6 +71,8 @@ jobs:
             const trigger = context.payload.comment;
             lines.push("", "---", "## 이번에 답해야 할 요청",
               trigger ? `@${trigger.user.login}의 댓글:\n${trigger.body}` : "위 디스커션 본문(새 글)에 답할 것");
+            const isMeeting = /회의록|코어타임/.test(`${d.title} ${d.category.name}`);
+            lines.push("", "---", `## 답변 유형: ${isMeeting ? "회의록 피드백" : "일반 답변"}`);
             fs.mkdirSync("/tmp/claude", { recursive: true });
             fs.writeFileSync("/tmp/claude/discussion.md", lines.join("\n"));
 
@@ -80,6 +86,7 @@ jobs:
             /tmp/claude/discussion.md 를 읽고 "이번에 답해야 할 요청"에 답할 것.
             필요하면 이 리포 파일과 CLAUDE.md를 참고하고, 최신 정보가 필요하면 웹 검색을 할 것.
             답변 규칙은 CLAUDE.md의 "디스커션 답변" 절을 따를 것.
+            파일 끝의 "답변 유형"이 "회의록 피드백"이면 CLAUDE.md의 "회의록 피드백" 절 형식을 따를 것.
             최종 답변은 reply 필드에 GitHub 마크다운으로 넣을 것.
           claude_args: |
             --max-turns 15

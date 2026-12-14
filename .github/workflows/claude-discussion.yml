@@ -72,6 +72,21 @@ jobs:
             lines.push("", "---", "## 이번에 답해야 할 요청",
               trigger ? `@${trigger.user.login}의 댓글:\n${trigger.body}` : "위 디스커션 본문(새 글)에 답할 것");
             const isMeeting = /회의록|코어타임/.test(`${d.title} ${d.category.name}`);
+            if (isMeeting) {
+              // 같은 기준(제목·카테고리에 회의록/코어타임)으로 직전 회의록을 찾아 붙임
+              const prev = await github.graphql(`query($owner:String!,$repo:String!){
+                repository(owner:$owner,name:$repo){
+                  discussions(first:50, orderBy:{field:CREATED_AT, direction:DESC}){
+                    nodes{ number title url body category{name} }
+                  }
+                }
+              }`, { owner, repo });
+              const last = prev.repository.discussions.nodes.find(
+                (x) => x.number < number && /회의록|코어타임/.test(`${x.title} ${x.category.name}`),
+              );
+              lines.push("", "---", "## 지난 회의록");
+              lines.push(last ? `# ${last.title}\n${last.url}\n\n${last.body}` : "(지난 회의록 없음)");
+            }
             lines.push("", "---", `## 답변 유형: ${isMeeting ? "회의록 피드백" : "일반 답변"}`);
             fs.mkdirSync("/tmp/claude", { recursive: true });
             fs.writeFileSync("/tmp/claude/discussion.md", lines.join("\n"));

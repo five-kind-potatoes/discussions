@@ -92,6 +92,25 @@ function parseLine(text, today) {
   return { start, end, time, title, kind, owner, status, note };
 }
 
+// 꼬리표 없이 적은 줄에서 담당·확정 여부를 알아서 붙임
+// - 담당: "팀장", 팀원 이름(SECRETARY_MEMBERS), "다 같이/전원/팀" → 팀
+// - 추정: "쯤", "아마", "미정", "?", "추정", "예정인 듯", "들림"
+const MEMBERS = (process.env.SECRETARY_MEMBERS || "Lee,Brian,Hailey,Jay,Ron").split(/\s*,\s*/).filter(Boolean);
+function autoTag(ev) {
+  const text = `${ev.title} ${ev.note || ""}`;
+  if (!ev.owner) {
+    const names = MEMBERS.filter((m) => new RegExp(`(^|[^A-Za-z])${m}([^A-Za-z]|$)`, "i").test(text));
+    if (/팀장/.test(text)) ev.owner = "팀장";
+    else if (names.length) ev.owner = names.join(", ");
+    else if (/다\s*같이|전원|모두|팀\s*전체/.test(text)) ev.owner = "팀";
+  }
+  if (!ev.status) {
+    if (/쯤|아마|미정|\?|추정|인\s*듯|들림|예상/.test(text)) ev.status = "추정";
+    else if (/진행\s*중/.test(text)) ev.status = "진행중";
+  }
+  return ev;
+}
+
 // 마크다운 텍스트에서 일정·반복 일정 추출
 function parseText(body, { source = "", today, defaultSection = "일정" } = {}) {
   const events = [];
@@ -109,7 +128,7 @@ function parseText(body, { source = "", today, defaultSection = "일정" } = {})
     const done = !!(it && it[1] && it[1].toLowerCase() === "x");
     const ev = parseLine(line, today);
     if (ev) {
-      if (!done) events.push({ ...ev, title: ev.title || section, section: ev.kind || section, source });
+      if (!done) events.push(autoTag({ ...ev, title: ev.title || section, section: ev.kind || section, source }));
     } else if (it && /매\s*(?:주|일|월)|매주|격주|평일|주말/.test(line)) {
       recurring.push({ text: line, section, source });
     }
@@ -133,10 +152,10 @@ function dday(e, today) {
 
 // 구분은 5개로 묶음: 휴일·마감·멘토·발표·공통 (나머지는 모두 공통)
 const CATEGORIES = [
-  [/참고|공휴일|휴일|휴무|쉬는|부재|휴가|외출/, "휴일", "🏖"],
-  [/마감|제출/, "마감", "⏰"],
-  [/멘토/, "멘토", "🤝"],
-  [/발표|리허설|평가|리뷰/, "발표", "🎤"],
+  [/참고|공휴일|휴일|휴무|쉬는|쉼|부재|휴가|외출|연차|불참|결석|빠짐|병원|여행/, "휴일", "🏖"],
+  [/마감|제출|업로드|발송|기한|데드라인|deadline/i, "마감", "⏰"],
+  [/멘토|멘토링|코치|커피챗/, "멘토", "🤝"],
+  [/발표|리허설|평가|리뷰|시연|데모|demo/i, "발표", "🎤"],
 ];
 function category(section, title = "") {
   // 구분이 따로 없을 때(댓글 등록·프로젝트 기본값)만 제목으로 추측함
@@ -204,12 +223,9 @@ function render({ events, recurring }, now = new Date(), calendarUrl = "") {
     "",
     "<details><summary>📝 일정 등록 방법</summary>",
     "",
-    "- 이 글 본문이나 댓글에 `- 날짜 내용` 형식으로 한 줄씩 적으면 돼요",
-    "- 예: `- 12/20(일) 14:00 코어타임 회의`, `- 12/25 ~ 12/27 팀 휴일`, `- [ ] 1/2(토): Lee 부재`",
-    "- 끝난 일정은 `- [x]`로 체크하거나 지우면 목록에서 빠져요",
-    "- 구분은 공통·마감·멘토·휴일·발표 5개예요. 본문의 `## 제목`이나 줄의 `[마감]` 꼬리표로 정해지고, 나머지는 공통이에요",
-    "- 꼬리표: `@담당`, `(추정)`·`(확정)`·`(진행중)`, `// 비고`",
-    "- 예: `- 2026-12-18(금) 10:00 첫 기획 평가 [마감] @팀장 (추정) // LMS로 시각 확인 필요`",
+    "- 이 글 댓글에 `- 날짜 내용`만 한 줄씩 적으면 돼요. 구분·담당·추정은 감자비서가 알아서 붙여요",
+    "- 예: `- 12/20 14시 코어타임 회의`, `- 12/25 ~ 12/27 팀 휴일`, `- 1/2 Lee 부재`, `- 12/21 멘토 미팅 월요일쯤?`",
+    "- 끝난 일정은 줄을 지우거나 `- [x]`로 체크하면 빠져요",
     "",
     "</details>",
     "",
@@ -374,6 +390,14 @@ async function run({ github, context, core }) {
     } catch (e) {
       // 앱에 조직 Projects 읽기 권한이 없으면 #1 일정만으로 브리핑함
       core.warning(`프로젝트 보드를 읽지 못해 #1 일정만 씀: ${e.message}`);
+      // 진단: 이 토큰으로 보이는 조직 프로젝트 목록을 남김 (번호가 다르거나 권한이 없을 때 원인 파악용)
+      try {
+        const r = await github.graphql(`query($org:String!){ organization(login:$org){ projectsV2(first:20){ nodes{ number title } } } }`,
+          { org: process.env.SECRETARY_ORG || owner });
+        core.warning(`이 토큰으로 보이는 프로젝트: ${JSON.stringify(r.organization.projectsV2.nodes)}`);
+      } catch (e2) {
+        core.warning(`프로젝트 목록도 못 읽음: ${e2.message}`);
+      }
     }
   }
   if (mode === "collect") {

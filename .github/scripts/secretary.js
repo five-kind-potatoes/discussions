@@ -87,7 +87,7 @@ function parseLine(text, today) {
   const title = rest
     .replace(/^[\s:：,\-–~]+/, "")
     .replace(/\s+/g, " ")
-    .replace(/[\s:：,]+$/, "")
+    .replace(/[\s:：,\-–—~·|]+$/, "")
     .trim();
   return { start, end, time, title, kind, owner, status, note };
 }

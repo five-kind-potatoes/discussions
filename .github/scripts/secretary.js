@@ -348,7 +348,7 @@ async function fetchProject(github, org, number, today, core) {
   return events;
 }
 
-async function run({ github, context, core }) {
+async function run({ github, context, core, getOctokit }) {
   const number = Number(process.env.SECRETARY_DISCUSSION || 1);
   const daily = process.env.SECRETARY_DAILY === "true";
   const { owner, repo } = context.repo;
@@ -386,13 +386,16 @@ async function run({ github, context, core }) {
   const projectNo = Number(process.env.SECRETARY_PROJECT || 0);
   if (projectNo) {
     try {
-      data.events.push(...(await fetchProject(github, process.env.SECRETARY_ORG || owner, projectNo, kstToday(now), core)));
+      // SECRETARY_PROJECT_TOKEN(read:project 권한 토큰)이 있으면 보드는 그 토큰으로 읽음
+      const pg = process.env.PROJECT_TOKEN && getOctokit ? getOctokit(process.env.PROJECT_TOKEN) : github;
+      data.events.push(...(await fetchProject(pg, process.env.SECRETARY_ORG || owner, projectNo, kstToday(now), core)));
     } catch (e) {
       // 앱에 조직 Projects 읽기 권한이 없으면 #1 일정만으로 브리핑함
       core.warning(`프로젝트 보드를 읽지 못해 #1 일정만 씀: ${e.message}`);
       // 진단: 이 토큰으로 보이는 조직 프로젝트 목록을 남김 (번호가 다르거나 권한이 없을 때 원인 파악용)
       try {
-        const r = await github.graphql(`query($org:String!){ organization(login:$org){ projectsV2(first:20){ nodes{ number title } } } }`,
+        const pg = process.env.PROJECT_TOKEN && getOctokit ? getOctokit(process.env.PROJECT_TOKEN) : github;
+        const r = await pg.graphql(`query($org:String!){ organization(login:$org){ projectsV2(first:20){ nodes{ number title } } } }`,
           { org: process.env.SECRETARY_ORG || owner });
         core.warning(`이 토큰으로 보이는 프로젝트: ${JSON.stringify(r.organization.projectsV2.nodes)}`);
       } catch (e2) {

@@ -374,6 +374,14 @@ async function run({ github, context, core }) {
     } catch (e) {
       // 앱에 조직 Projects 읽기 권한이 없으면 #1 일정만으로 브리핑함
       core.warning(`프로젝트 보드를 읽지 못해 #1 일정만 씀: ${e.message}`);
+      // 진단: 이 토큰으로 보이는 조직 프로젝트 목록을 남김 (번호가 다르거나 권한이 없을 때 원인 파악용)
+      try {
+        const r = await github.graphql(`query($org:String!){ organization(login:$org){ projectsV2(first:20){ nodes{ number title } } } }`,
+          { org: process.env.SECRETARY_ORG || owner });
+        core.warning(`이 토큰으로 보이는 프로젝트: ${JSON.stringify(r.organization.projectsV2.nodes)}`);
+      } catch (e2) {
+        core.warning(`프로젝트 목록도 못 읽음: ${e2.message}`);
+      }
     }
   }
   if (mode === "collect") {

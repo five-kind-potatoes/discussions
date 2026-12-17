@@ -392,6 +392,18 @@ async function run({ github, context, core, getOctokit }) {
       data: { events: saved.events.map(revive), recurring: saved.recurring } });
   }
   const data = collect(discussion, comments, kstToday(now));
+  // 리포의 일정 파일(.github/secretary/schedule.md)도 함께 읽음
+  const extra = process.env.SECRETARY_SCHEDULE_FILE || `${process.env.GITHUB_WORKSPACE || "."}/.github/secretary/schedule.md`;
+  try {
+    const fs = require("fs");
+    if (fs.existsSync(extra)) {
+      const r = parseText(fs.readFileSync(extra, "utf8"), { source: "schedule.md", today: kstToday(now), defaultSection: "일정" });
+      data.events.push(...r.events);
+      core.info(`일정 파일에서 ${r.events.length}개 읽음`);
+    }
+  } catch (e) {
+    core.warning(`일정 파일을 읽지 못함: ${e.message}`);
+  }
   const projectNo = Number(process.env.SECRETARY_PROJECT || 0);
   if (projectNo) {
     try {

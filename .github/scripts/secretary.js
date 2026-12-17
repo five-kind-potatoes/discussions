@@ -1,0 +1,411 @@
+// 🥔📅 감자비서 일정관리 스크립트
+// - 원본: 디스커션 #1(팀원 일정 공유) 본문 + 최상위 댓글
+// - 날짜가 들어간 "- 항목" 줄을 일정으로 인식함 (예: "- 12/25(금) ~ 12/27(일)", "- [ ] 1/1(금): Ron, Lee")
+// - "- [x]"로 체크한 줄은 끝난 일정으로 보고 뺌
+// - 본문의 "## 제목"이 일정 구분이 됨 (예: 팀 전체 휴일, 개인 부재 일정)
+// - 감자비서 댓글 1개(마커)를 계속 고쳐 씀. 매일 아침 실행 때 오늘 일정이 있으면 그 댓글에 답글로 알림
+// - Claude를 쓰지 않아 비용이 들지 않음
+
+const MARKER = "<!-- potato-secretary -->";
+const DAILY_MARKER = "<!-- potato-secretary-daily -->";
+const DAY_MS = 24 * 3600 * 1000;
+const WEEK = ["일", "월", "화", "수", "목", "금", "토"];
+const HORIZON_DAYS = Number(process.env.SECRETARY_HORIZON_DAYS || 45);
+
+// 2026-12-25, 2026.12.25, 12/25, 12.25, 12월 25일
+const DATE_SRC =
+  String.raw`(?:(\d{4})[-./]\s*)?(\d{1,2})\s*(?:[-/.]|월\s*)\s*(\d{1,2})\s*일?(?:\s*\(\s*[월화수목금토일]\s*\))?`;
+const RANGE_RE = new RegExp(`${DATE_SRC}\\s*(?:~|-|–|부터)\\s*(?:${DATE_SRC})`);
+const SINGLE_RE = new RegExp(DATE_SRC);
+const TIME_RE = /(오후|저녁|밤|오전|아침|새벽)?\s*(?:(\d{1,2}):(\d{2})|(\d{1,2})\s*시(?:\s*(\d{1,2})\s*분|\s*반)?)/;
+const ITEM_RE = /^\s*[-*+]\s+(?:\[( |x|X)\]\s*)?(.+)$/;
+
+// KST 기준 "오늘" (UTC 자정 Date로 표현)
+function kstToday(now = new Date()) {
+  const k = new Date(now.getTime() + 9 * 3600 * 1000);
+  return new Date(Date.UTC(k.getUTCFullYear(), k.getUTCMonth(), k.getUTCDate()));
+}
+
+// 연도가 없으면 오늘 기준 -6개월~+6개월 안에 드는 해로 정함
+function makeDate(y, m, d, today) {
+  const mm = Number(m);
+  const dd = Number(d);
+  if (!(mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31)) return null;
+  if (y) return new Date(Date.UTC(Number(y), mm - 1, dd));
+  const base = today.getUTCFullYear();
+  let best = null;
+  for (const yy of [base - 1, base, base + 1]) {
+    const c = new Date(Date.UTC(yy, mm - 1, dd));
+    if (!best || Math.abs(c - today) < Math.abs(best - today)) best = c;
+  }
+  return best;
+}
+
+function parseLine(text, today) {
+  let start;
+  let end;
+  let rest;
+  const r = text.match(RANGE_RE);
+  if (r) {
+    start = makeDate(r[1], r[2], r[3], today);
+    end = makeDate(r[4] || r[1], r[5], r[6], start || today);
+    if (end && start && end < start) end = makeDate(String(start.getUTCFullYear() + 1), r[5], r[6], today);
+    rest = text.replace(r[0], " ");
+  } else {
+    const s = text.match(SINGLE_RE);
+    if (!s) return null;
+    start = makeDate(s[1], s[2], s[3], today);
+    end = start;
+    rest = text.replace(s[0], " ");
+  }
+  if (!start) return null;
+  // 꼬리표: "// 비고", "[구분]", "@담당", "(추정)·(확정)·(진행중)"
+  let note = "";
+  const ni = rest.indexOf("//");
+  if (ni >= 0) {
+    note = rest.slice(ni + 2).trim();
+    rest = rest.slice(0, ni);
+  }
+  let kind = "";
+  rest = rest.replace(/\[([^\]]{1,10})\]/, (_, k) => ((kind = k.trim()), " "));
+  let owner = "";
+  rest = rest.replace(/(?:^|\s)@(\S+)/, (_, o) => ((owner = o.trim()), " "));
+  let status = "";
+  rest = rest.replace(/\(\s*(추정|확정|진행\s*중|미정)\s*\)/, (_, st) => ((status = st.replace(/\s/g, "")), " "));
+  let time = "";
+  // 시간은 날짜 바로 뒤에 올 때만 인식함 (내용 속 "13~18시" 같은 말은 그대로 둠)
+  const t = rest.match(new RegExp(`^[\\s:：,]*${TIME_RE.source}`));
+  if (t) {
+    let hh = Number(t[2] ?? t[4]);
+    const mi = t[5] != null ? Number(t[5]) : /반$/.test(t[0]) ? 30 : Number(t[3] ?? 0);
+    if (/오후|저녁|밤/.test(t[1] || "") && hh < 12) hh += 12;
+    if (hh < 24 && mi < 60) {
+      time = `${String(hh).padStart(2, "0")}:${String(mi).padStart(2, "0")}`;
+      rest = rest.replace(t[0], " ");
+    }
+  }
+  const title = rest
+    .replace(/^[\s:：,\-–~]+/, "")
+    .replace(/\s+/g, " ")
+    .replace(/[\s:：,]+$/, "")
+    .trim();
+  return { start, end, time, title, kind, owner, status, note };
+}
+
+// 마크다운 텍스트에서 일정·반복 일정 추출
+function parseText(body, { source = "", today, defaultSection = "일정" } = {}) {
+  const events = [];
+  const recurring = [];
+  let section = defaultSection;
+  for (const raw of String(body || "").split(/\r?\n/)) {
+    const h = raw.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/);
+    if (h) {
+      section = h[1].replace(/[*_`]/g, "").trim();
+      continue;
+    }
+    const it = raw.match(ITEM_RE);
+    const line = (it ? it[2] : raw).replace(/[*_`]/g, "").trim();
+    if (!line) continue;
+    const done = !!(it && it[1] && it[1].toLowerCase() === "x");
+    const ev = parseLine(line, today);
+    if (ev) {
+      if (!done) events.push({ ...ev, title: ev.title || section, section: ev.kind || section, source });
+    } else if (it && /매\s*(?:주|일|월)|매주|격주|평일|주말/.test(line)) {
+      recurring.push({ text: line, section, source });
+    }
+  }
+  return { events, recurring };
+}
+
+function fmtDate(d) {
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}(${WEEK[d.getUTCDay()]})`;
+}
+
+function fmtRange(e) {
+  return e.end - e.start > 0 ? `${fmtDate(e.start)} ~ ${fmtDate(e.end)}` : fmtDate(e.start);
+}
+
+function dday(e, today) {
+  if (e.start <= today && today <= e.end) return e.end > e.start ? "진행 중" : "D-DAY";
+  const n = Math.round((e.start - today) / DAY_MS);
+  return n === 0 ? "D-DAY" : `D-${n}`;
+}
+
+function sectionIcon(section, title = "") {
+  const text = `${section} ${title}`;
+  const rules = [
+    [/참고|공휴일|휴일|휴무|쉬는/, "🏖"],
+    [/부재|휴가|외출/, "🙋"],
+    [/마감/, "⏰"],
+    [/제출/, "📤"],
+    [/발표|리허설/, "🎤"],
+    [/평가|리뷰/, "📝"],
+    [/멘토/, "🤝"],
+    [/준비|점검/, "🧰"],
+    [/개발|구현/, "💻"],
+    [/회의|코어|스크럼/, "🗂"],
+    [/공통|시작/, "🚀"],
+  ];
+  for (const [re, icon] of [...rules.map(([r, i]) => [r, i, section]), ...rules.map(([r, i]) => [r, i, text])].map(([r, i, t]) => [r.test(t), i])) {
+    if (re) return icon;
+  }
+  return "📌";
+}
+
+// 오늘 이후(진행 중 포함) 일정만 남기고 날짜순 정렬
+function upcoming(events, today, horizon = HORIZON_DAYS) {
+  const limit = new Date(today.getTime() + horizon * DAY_MS);
+  return events
+    .filter((e) => e.end >= today && e.start <= limit)
+    .sort((a, b) => a.start - b.start || a.time.localeCompare(b.time) || a.title.localeCompare(b.title, "ko"));
+}
+
+const esc = (t) => String(t).replace(/\|/g, "\\|");
+
+function badge(e) {
+  if (e.status === "추정") return " 🟠<sub>추정</sub>";
+  if (e.status === "진행중") return " 🔵<sub>진행 중</sub>";
+  if (e.status === "미정") return " ⚪<sub>미정</sub>";
+  return "";
+}
+
+function row(e, today) {
+  const when = e.time ? `${fmtRange(e)} ${e.time}` : fmtRange(e);
+  const what = `${esc(e.title)}${badge(e)}${e.note ? `<br><sub>💬 ${esc(e.note)}</sub>` : ""}`;
+  return `| ${when} | ${dday(e, today)} | ${sectionIcon(e.section, e.title)} ${esc(e.section)} | ${what} | ${esc(e.owner || "-")} |`;
+}
+
+function render({ events, recurring }, now = new Date()) {
+  const today = kstToday(now);
+  const list = upcoming(events, today);
+  const tomorrow = new Date(today.getTime() + DAY_MS);
+  const soon = list.filter((e) => e.start <= tomorrow);
+  const later = list.filter((e) => e.start > tomorrow);
+  const kst = new Date(now.getTime() + 9 * 3600 * 1000).toISOString().replace("T", " ").slice(0, 16);
+  const head = "| 날짜 | D-day | 구분 | 내용 | 담당 |\n| --- | :---: | --- | --- | :---: |";
+  const lines = [
+    MARKER,
+    "### 🥔📅 감자비서 일정 브리핑",
+    "",
+    `> 오늘은 **${fmtDate(today)}**이에요. 앞으로 ${HORIZON_DAYS}일 안의 일정 ${list.length}개를 정리했어요.` +
+      (list.some((e) => e.status === "추정") ? " 🟠는 아직 확정되지 않은 일정이에요." : ""),
+    "",
+    "#### 🔔 오늘·내일",
+    soon.length ? `${head}\n${soon.map((e) => row(e, today)).join("\n")}` : "오늘·내일은 잡힌 일정이 없어요. 집중하기 좋은 날이에요! 💪",
+    "",
+    "#### 🗓 다가오는 일정",
+    later.length ? `${head}\n${later.map((e) => row(e, today)).join("\n")}` : "아직 없어요.",
+  ];
+  if (recurring.length) {
+    lines.push("", "#### 🔁 반복 일정", ...recurring.map((r) => `- ${sectionIcon(r.section, r.text)} ${r.text} <sub>(${r.section})</sub>`));
+  }
+  lines.push(
+    "",
+    "<details><summary>📝 일정 등록 방법</summary>",
+    "",
+    "- 이 글 본문이나 댓글에 `- 날짜 내용` 형식으로 한 줄씩 적으면 돼요",
+    "- 예: `- 12/20(일) 14:00 코어타임 회의`, `- 12/25 ~ 12/27 팀 휴일`, `- [ ] 1/2(토): Lee 부재`",
+    "- 끝난 일정은 `- [x]`로 체크하거나 지우면 목록에서 빠져요",
+    "- 본문의 `## 제목`이 구분(휴일·부재·회의·마감 등)이 돼요. 줄마다 `[마감]`처럼 적으면 그 줄만 구분이 바뀌어요",
+    "- 꼬리표: `@담당`, `(추정)`·`(확정)`·`(진행중)`, `// 비고`",
+    "- 예: `- 2026-12-18(금) 10:00 첫 기획 평가 [마감] @팀장 (추정) // LMS로 시각 확인 필요`",
+    "",
+    "</details>",
+    "",
+    `<sub>${kst} KST 기준. 감자비서가 이 댓글을 계속 고쳐 써요. 매일 아침 8시 반에 D-day를 새로 계산하고, 오늘 일정이 있으면 답글로 알려 드려요.</sub>`,
+  );
+  return lines.join("\n");
+}
+
+function renderDaily({ events }, now = new Date()) {
+  const today = kstToday(now);
+  const todays = upcoming(events, today, 0);
+  if (!todays.length) return null;
+  const items = todays.map((e) => `- ${sectionIcon(e.section, e.title)} ${e.time ? `**${e.time}** ` : ""}${e.title}${badge(e)} <sub>(${e.section}${e.owner ? ` · ${e.owner}` : ""}${e.end > e.start ? ` · ${fmtRange(e)}` : ""})</sub>${e.note ? `\n  - 💬 ${e.note}` : ""}`);
+  return [
+    DAILY_MARKER,
+    `☀️ 좋은 아침이에요! 감자비서가 **${fmtDate(today)}** 오늘 일정을 알려 드려요.`,
+    "",
+    ...items,
+    "",
+    "오늘도 화이팅이에요 🥔✨",
+  ].join("\n");
+}
+
+function collect(discussion, comments, today) {
+  const all = { events: [], recurring: [] };
+  const add = (r) => {
+    all.events.push(...r.events);
+    all.recurring.push(...r.recurring);
+  };
+  add(parseText(discussion.body, { source: "본문", today }));
+  for (const c of comments) {
+    if (c.replyTo || c.isMinimized) continue;
+    const body = String(c.body || "");
+    if (body.includes(MARKER) || body.includes(DAILY_MARKER)) continue;
+    if (!c.author || c.author.login.endsWith("[bot]")) continue;
+    add(parseText(body, { source: c.author.login, today, defaultSection: `${c.author.login} 등록` }));
+  }
+  return all;
+}
+
+// 조직 Projects(v2) 보드 항목 → 일정
+// 필드 이름으로 역할을 찾음: 날짜형 필드(또는 "날짜"·"일자"), "구분", "담당", "상태"/Status, "확정"/"추정", "비고"/"메모"
+// 상태가 완료·취소인 항목, 날짜가 없는 항목은 뺌
+function fieldRole(name) {
+  const n = String(name || "").toLowerCase();
+  if (/구분|분류|type|category/.test(n)) return "kind";
+  if (/담당|assignee|owner/.test(n)) return "owner";
+  if (/확정|추정|confirm/.test(n)) return "status";
+  if (/상태|status|진행/.test(n)) return "progress";
+  if (/비고|메모|note|memo/.test(n)) return "note";
+  if (/날짜|일자|date|일정|마감|due/.test(n)) return "date";
+  return "";
+}
+
+function projectItemToEvent(item, today) {
+  const f = { kind: "", owner: "", status: "", progress: "", note: "", date: "", end: "" };
+  for (const v of item.fieldValues.nodes) {
+    if (!v || !v.field) continue;
+    const role = fieldRole(v.field.name);
+    const val = v.date ?? v.name ?? v.text ?? (v.number != null ? String(v.number) : "");
+    if (!val) continue;
+    if (v.date) {
+      if (!f.date) f.date = v.date;
+      else if (/끝|종료|end/i.test(v.field.name)) f.end = v.date;
+      continue;
+    }
+    if (role === "date" && !f.date) f.date = val;
+    else if (role && role !== "date" && !f[role]) f[role] = val;
+    // 값으로도 확정/추정 판별 (필드 이름이 달라도 동작하게)
+    if (!f.status && /^(확정|추정|미정)$/.test(val)) f.status = val;
+  }
+  const title = (item.content && item.content.title) || "";
+  if (!f.date || /완료|취소|done|closed/i.test(f.progress)) return null;
+  const ev = parseLine(`${f.date}${f.end ? ` ~ ${f.end}` : ""} ${title}`, today);
+  if (!ev) return null;
+  const status = /진행/.test(f.progress) && f.status !== "추정" ? "진행중" : f.status.replace(/\s/g, "");
+  return {
+    ...ev,
+    title: ev.title || title || "(제목 없음)",
+    section: f.kind || "프로젝트",
+    owner: f.owner && f.owner !== "-" ? f.owner : "",
+    status,
+    note: f.note,
+    source: "project",
+  };
+}
+
+async function fetchProject(github, org, number, today, core) {
+  const q = `query($org:String!,$n:Int!,$after:String){
+    organization(login:$org){ projectV2(number:$n){
+      title
+      items(first:100, after:$after){
+        pageInfo{hasNextPage endCursor}
+        nodes{
+          isArchived
+          content{ ... on DraftIssue{title} ... on Issue{title} ... on PullRequest{title} }
+          fieldValues(first:30){ nodes{
+            ... on ProjectV2ItemFieldDateValue{ date field{ ... on ProjectV2FieldCommon{name} } }
+            ... on ProjectV2ItemFieldTextValue{ text field{ ... on ProjectV2FieldCommon{name} } }
+            ... on ProjectV2ItemFieldSingleSelectValue{ name field{ ... on ProjectV2FieldCommon{name} } }
+            ... on ProjectV2ItemFieldNumberValue{ number field{ ... on ProjectV2FieldCommon{name} } }
+          } }
+        }
+      }
+    } }
+  }`;
+  const events = [];
+  let after = null;
+  do {
+    const r = await github.graphql(q, { org, n: number, after });
+    const items = r.organization.projectV2.items;
+    for (const it of items.nodes) {
+      if (it.isArchived) continue;
+      const ev = projectItemToEvent(it, today);
+      if (ev) events.push(ev);
+    }
+    after = items.pageInfo.hasNextPage ? items.pageInfo.endCursor : null;
+  } while (after);
+  core.info(`프로젝트 보드 일정 ${events.length}개 읽음`);
+  return events;
+}
+
+async function run({ github, context, core }) {
+  const number = Number(process.env.SECRETARY_DISCUSSION || 1);
+  const daily = process.env.SECRETARY_DAILY === "true";
+  const { owner, repo } = context.repo;
+  const query = `query($owner:String!,$repo:String!,$number:Int!,$after:String){
+    repository(owner:$owner,name:$repo){
+      discussion(number:$number){
+        id body
+        comments(first:100, after:$after){
+          pageInfo{hasNextPage endCursor}
+          nodes{ id body isMinimized author{login} replyTo{id} }
+        }
+      }
+    }
+  }`;
+  let after = null;
+  let discussion = null;
+  const comments = [];
+  do {
+    const res = await github.graphql(query, { owner, repo, number, after });
+    discussion = res.repository.discussion;
+    comments.push(...discussion.comments.nodes);
+    after = discussion.comments.pageInfo.hasNextPage ? discussion.comments.pageInfo.endCursor : null;
+  } while (after);
+
+  const now = new Date();
+  const data = collect(discussion, comments, kstToday(now));
+  const projectNo = Number(process.env.SECRETARY_PROJECT || 0);
+  if (projectNo) {
+    try {
+      data.events.push(...(await fetchProject(github, process.env.SECRETARY_ORG || owner, projectNo, kstToday(now), core)));
+    } catch (e) {
+      // 앱에 조직 Projects 읽기 권한이 없으면 #1 일정만으로 브리핑함
+      core.warning(`프로젝트 보드를 읽지 못해 #1 일정만 씀: ${e.message}`);
+    }
+  }
+  const body = render(data, now);
+  core.info(body);
+
+  const addComment = (b, replyToId) =>
+    github.graphql(
+      `mutation($id:ID!,$body:String!,$reply:ID){
+        addDiscussionComment(input:{discussionId:$id, body:$body, replyToId:$reply}){ comment{ id url } }
+      }`,
+      { id: discussion.id, body: b, reply: replyToId || null },
+    );
+
+  let existing = comments.filter((c) => !c.replyTo && String(c.body || "").includes(MARKER)).pop();
+  let statusId = existing && existing.id;
+  if (!existing) {
+    statusId = (await addComment(body)).addDiscussionComment.comment.id;
+  } else {
+    try {
+      await github.graphql(
+        `mutation($id:ID!,$body:String!){
+          updateDiscussionComment(input:{commentId:$id, body:$body}){ comment{ url } }
+        }`,
+        { id: existing.id, body },
+      );
+    } catch (e) {
+      // 다른 계정이 쓴 브리핑 댓글은 고칠 수 없으니 새로 만듦
+      core.warning(`기존 브리핑 댓글 수정 실패, 새로 작성함: ${e.message}`);
+      statusId = (await addComment(body)).addDiscussionComment.comment.id;
+    }
+  }
+
+  if (daily) {
+    const msg = renderDaily(data, now);
+    if (msg) {
+      core.info(msg);
+      await addComment(msg, statusId);
+    } else {
+      core.info("오늘 일정이 없어 아침 알림은 건너뜀");
+    }
+  }
+}
+
+module.exports = { run, projectItemToEvent, fieldRole, parseText, parseLine, render, renderDaily, collect, kstToday, upcoming };

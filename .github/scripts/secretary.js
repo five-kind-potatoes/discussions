@@ -87,7 +87,7 @@ function parseLine(text, today) {
   const title = rest
     .replace(/^[\s:：,\-–~]+/, "")
     .replace(/\s+/g, " ")
-    .replace(/[\s:：,]+$/, "")
+    .replace(/[\s:：,\-–—~·|]+$/, "")
     .trim();
   return { start, end, time, title, kind, owner, status, note };
 }
@@ -298,11 +298,12 @@ function projectItemToEvent(item, today) {
     if (!f.status && /^(확정|추정|미정)$/.test(val)) f.status = val;
   }
   const title = (item.content && item.content.title) || "";
-  if (!f.date || /완료|취소|done|closed/i.test(f.progress)) return null;
-  const ev = parseLine(`${f.date}${f.end ? ` ~ ${f.end}` : ""} ${title}`, today);
+  if (/완료|취소|done|closed/i.test(f.progress)) return null;
+  // 날짜 필드가 없으면 제목 속 날짜를 씀 (예: "기획리뷰 1차: 12/18(금)")
+  const ev = f.date ? parseLine(`${f.date}${f.end ? ` ~ ${f.end}` : ""} ${title}`, today) : parseLine(title, today);
   if (!ev) return null;
-  const status = /진행/.test(f.progress) && f.status !== "추정" ? "진행중" : f.status.replace(/\s/g, "");
-  return {
+  const status = /진행|in\s*progress/i.test(f.progress) && f.status !== "추정" ? "진행중" : f.status.replace(/\s/g, "");
+  return autoTag({
     ...ev,
     title: ev.title || title || "(제목 없음)",
     section: f.kind || "프로젝트",
@@ -310,7 +311,7 @@ function projectItemToEvent(item, today) {
     status,
     note: f.note,
     source: "project",
-  };
+  });
 }
 
 async function fetchProject(github, org, number, today, core) {
@@ -333,18 +334,26 @@ async function fetchProject(github, org, number, today, core) {
     } }
   }`;
   const events = [];
+  let debugCount = 0;
+  let total = 0;
   let after = null;
   do {
     const r = await github.graphql(q, { org, n: number, after });
+    total += r.organization.projectV2.items.nodes.length;
     const items = r.organization.projectV2.items;
     for (const it of items.nodes) {
       if (it.isArchived) continue;
+      // 진단: 첫 항목들의 필드 이름·값을 로그에 남김 (필드 이름이 예상과 다를 때 원인 파악용)
+      if (events.length + debugCount < 3) {
+        debugCount += 1;
+        core.info(`보드 항목 예시: ${JSON.stringify({ title: it.content && it.content.title, fields: it.fieldValues.nodes.filter((v) => v && v.field).map((v) => [v.field.name, v.date ?? v.name ?? v.text ?? v.number]) })}`);
+      }
       const ev = projectItemToEvent(it, today);
       if (ev) events.push(ev);
     }
     after = items.pageInfo.hasNextPage ? items.pageInfo.endCursor : null;
   } while (after);
-  core.info(`프로젝트 보드 일정 ${events.length}개 읽음`);
+  core.info(`프로젝트 보드 항목 ${total}개 중 일정 ${events.length}개 읽음`);
   return events;
 }
 

@@ -333,18 +333,26 @@ async function fetchProject(github, org, number, today, core) {
     } }
   }`;
   const events = [];
+  let debugCount = 0;
+  let total = 0;
   let after = null;
   do {
     const r = await github.graphql(q, { org, n: number, after });
+    total += r.organization.projectV2.items.nodes.length;
     const items = r.organization.projectV2.items;
     for (const it of items.nodes) {
       if (it.isArchived) continue;
+      // 진단: 첫 항목들의 필드 이름·값을 로그에 남김 (필드 이름이 예상과 다를 때 원인 파악용)
+      if (events.length + debugCount < 3) {
+        debugCount += 1;
+        core.info(`보드 항목 예시: ${JSON.stringify({ title: it.content && it.content.title, fields: it.fieldValues.nodes.filter((v) => v && v.field).map((v) => [v.field.name, v.date ?? v.name ?? v.text ?? v.number]) })}`);
+      }
       const ev = projectItemToEvent(it, today);
       if (ev) events.push(ev);
     }
     after = items.pageInfo.hasNextPage ? items.pageInfo.endCursor : null;
   } while (after);
-  core.info(`프로젝트 보드 일정 ${events.length}개 읽음`);
+  core.info(`프로젝트 보드 항목 ${total}개 중 일정 ${events.length}개 읽음`);
   return events;
 }
 

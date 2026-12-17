@@ -18,26 +18,23 @@ const toDate = (s) => new Date(`${String(s).slice(0, 10)}T00:00:00Z`);
 const key = (d) => d.toISOString().slice(0, 10);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
-// [정규식, 아이콘, 배경색, 글자색]
+// 구분은 5개로 묶음: 휴일·마감·멘토·발표·공통 (나머지는 모두 공통)
+// [정규식, 아이콘, 배경색, 글자색, 이름]
 const KINDS = [
-  [/참고|공휴일|휴일|휴무|쉬는/, "🏖", "#ffe1e1", "#b23a3a", "휴일"],
-  [/부재|휴가|외출/, "🙋", "#efe6ff", "#6b46c1", "부재"],
-  [/마감/, "⏰", "#ffd9c7", "#b4441a", "마감"],
-  [/제출/, "📤", "#fff1b8", "#8a6100", "제출"],
-  [/발표|리허설/, "🎤", "#d7ecff", "#1f5fa8", "발표"],
-  [/평가|리뷰/, "📝", "#d9f5e4", "#1e7a47", "평가"],
+  [/참고|공휴일|휴일|휴무|쉬는|부재|휴가|외출/, "🏖", "#ffe1e1", "#b23a3a", "휴일"],
+  [/마감|제출/, "⏰", "#ffd9c7", "#b4441a", "마감"],
   [/멘토/, "🤝", "#ffe3f1", "#a8336d", "멘토"],
-  [/준비|점검/, "🧰", "#e6f0f3", "#3d6470", "준비"],
-  [/개발|구현/, "💻", "#e3e8ff", "#3949ab", "개발"],
-  [/회의|코어|스크럼/, "🗂", "#f1ecdf", "#6d5a2e", "회의"],
-  [/공통|시작/, "🚀", "#fde9d4", "#9a4f12", "공통"],
+  [/발표|리허설|평가|리뷰/, "🎤", "#d7ecff", "#1f5fa8", "발표"],
 ];
+const COMMON = [null, "🚀", "#e9f5e1", "#3f6b22", "공통"];
 function kindOf(e) {
-  for (const t of [e.section || "", `${e.section || ""} ${e.title || ""}`]) {
+  // 구분이 따로 없을 때(댓글 등록·프로젝트 기본값)만 제목으로 추측함
+  const generic = /등록$|^일정$|^프로젝트$|^$/.test(e.section || "");
+  for (const t of generic ? [e.section || "", e.title || ""] : [e.section || ""]) {
     const k = KINDS.find(([re]) => re.test(t));
     if (k) return k;
   }
-  return [null, "📌", "#f3efe9", "#5b4636", "기타"];
+  return COMMON;
 }
 
 const today = toDate(data.today);
@@ -82,7 +79,8 @@ const cells = days
     const m = d.getUTCMonth();
     const label = m !== monthShown || d.getUTCDate() === 1 ? `${m + 1}/${d.getUTCDate()}` : `${d.getUTCDate()}`;
     monthShown = m;
-    const holiday = list.some((e) => kindOf(e)[4] === "휴일");
+    // 빨간 날은 공휴일·팀 휴일만 (개인 부재는 제외)
+    const holiday = list.some((e) => /공휴일|휴일|휴무/.test(`${e.section || ""} ${e.title || ""}`));
     const more = list.length > MAX ? `<div class="more">+${list.length - MAX}개 더</div>` : "";
     return `<div class="cell${isToday ? " today" : ""}${past ? " past" : ""}${w >= 5 || holiday ? " weekend" : ""}${w === 6 || holiday ? " sun" : ""}">
       <div class="dn">${label}${isToday ? '<span class="tb">오늘</span>' : ""}</div>
@@ -91,7 +89,8 @@ const cells = days
   .join("");
 
 const fmt = (d) => `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
-const legend = [...usedKinds.entries()]
+const legend = [...KINDS, COMMON]
+  .map((k) => [k[4], [k[1], k[2], k[3]]])
   .map(([label, [icon, bg, fg]]) => `<span class="lg" style="--bg:${bg};--fg:${fg}">${icon} ${label}</span>`)
   .join("");
 const potato = fs.readFileSync(path.join(here, "potato.png")).toString("base64");

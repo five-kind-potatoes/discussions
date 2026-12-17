@@ -131,25 +131,24 @@ function dday(e, today) {
   return n === 0 ? "D-DAY" : `D-${n}`;
 }
 
-function sectionIcon(section, title = "") {
-  const text = `${section} ${title}`;
-  const rules = [
-    [/참고|공휴일|휴일|휴무|쉬는/, "🏖"],
-    [/부재|휴가|외출/, "🙋"],
-    [/마감/, "⏰"],
-    [/제출/, "📤"],
-    [/발표|리허설/, "🎤"],
-    [/평가|리뷰/, "📝"],
-    [/멘토/, "🤝"],
-    [/준비|점검/, "🧰"],
-    [/개발|구현/, "💻"],
-    [/회의|코어|스크럼/, "🗂"],
-    [/공통|시작/, "🚀"],
-  ];
-  for (const [re, icon] of [...rules.map(([r, i]) => [r, i, section]), ...rules.map(([r, i]) => [r, i, text])].map(([r, i, t]) => [r.test(t), i])) {
-    if (re) return icon;
+// 구분은 5개로 묶음: 휴일·마감·멘토·발표·공통 (나머지는 모두 공통)
+const CATEGORIES = [
+  [/참고|공휴일|휴일|휴무|쉬는|부재|휴가|외출/, "휴일", "🏖"],
+  [/마감|제출/, "마감", "⏰"],
+  [/멘토/, "멘토", "🤝"],
+  [/발표|리허설|평가|리뷰/, "발표", "🎤"],
+];
+function category(section, title = "") {
+  // 구분이 따로 없을 때(댓글 등록·프로젝트 기본값)만 제목으로 추측함
+  const generic = /등록$|^일정$|^프로젝트$|^$/.test(section || "");
+  for (const t of generic ? [section, title] : [section]) {
+    const c = CATEGORIES.find(([re]) => re.test(t));
+    if (c) return { name: c[1], icon: c[2] };
   }
-  return "📌";
+  return { name: "공통", icon: "🚀" };
+}
+function sectionIcon(section, title = "") {
+  return category(section, title).icon;
 }
 
 // 오늘 이후(진행 중 포함) 일정만 남기고 날짜순 정렬
@@ -172,7 +171,7 @@ function badge(e) {
 function row(e, today) {
   const when = e.time ? `${fmtRange(e)} ${e.time}` : fmtRange(e);
   const what = `${esc(e.title)}${badge(e)}${e.note ? `<br><sub>💬 ${esc(e.note)}</sub>` : ""}`;
-  return `| ${when} | ${dday(e, today)} | ${sectionIcon(e.section, e.title)} ${esc(e.section)} | ${what} | ${esc(e.owner || "-")} |`;
+  return `| ${when} | ${dday(e, today)} | ${sectionIcon(e.section, e.title)} ${category(e.section, e.title).name} | ${what} | ${esc(e.owner || "-")} |`;
 }
 
 function render({ events, recurring }, now = new Date(), calendarUrl = "") {
@@ -199,7 +198,7 @@ function render({ events, recurring }, now = new Date(), calendarUrl = "") {
     ...(calendarUrl ? ["", "</details>"] : []),
   ];
   if (recurring.length) {
-    lines.push("", "#### 🔁 반복 일정", ...recurring.map((r) => `- ${sectionIcon(r.section, r.text)} ${r.text} <sub>(${r.section})</sub>`));
+    lines.push("", "#### 🔁 반복 일정", ...recurring.map((r) => `- ${sectionIcon(r.section, r.text)} ${r.text} <sub>(${category(r.section, r.text).name})</sub>`));
   }
   lines.push(
     "",
@@ -208,7 +207,7 @@ function render({ events, recurring }, now = new Date(), calendarUrl = "") {
     "- 이 글 본문이나 댓글에 `- 날짜 내용` 형식으로 한 줄씩 적으면 돼요",
     "- 예: `- 12/20(일) 14:00 코어타임 회의`, `- 12/25 ~ 12/27 팀 휴일`, `- [ ] 1/2(토): Lee 부재`",
     "- 끝난 일정은 `- [x]`로 체크하거나 지우면 목록에서 빠져요",
-    "- 본문의 `## 제목`이 구분(휴일·부재·회의·마감 등)이 돼요. 줄마다 `[마감]`처럼 적으면 그 줄만 구분이 바뀌어요",
+    "- 구분은 공통·마감·멘토·휴일·발표 5개예요. 본문의 `## 제목`이나 줄의 `[마감]` 꼬리표로 정해지고, 나머지는 공통이에요",
     "- 꼬리표: `@담당`, `(추정)`·`(확정)`·`(진행중)`, `// 비고`",
     "- 예: `- 2026-12-18(금) 10:00 첫 기획 평가 [마감] @팀장 (추정) // LMS로 시각 확인 필요`",
     "",
@@ -223,7 +222,7 @@ function renderDaily({ events }, now = new Date()) {
   const today = kstToday(now);
   const todays = upcoming(events, today, 0);
   if (!todays.length) return null;
-  const items = todays.map((e) => `- ${sectionIcon(e.section, e.title)} ${e.time ? `**${e.time}** ` : ""}${e.title}${badge(e)} <sub>(${e.section}${e.owner ? ` · ${e.owner}` : ""}${e.end > e.start ? ` · ${fmtRange(e)}` : ""})</sub>${e.note ? `\n  - 💬 ${e.note}` : ""}`);
+  const items = todays.map((e) => `- ${sectionIcon(e.section, e.title)} ${e.time ? `**${e.time}** ` : ""}${e.title}${badge(e)} <sub>(${category(e.section, e.title).name}${e.owner ? ` · ${e.owner}` : ""}${e.end > e.start ? ` · ${fmtRange(e)}` : ""})</sub>${e.note ? `\n  - 💬 ${e.note}` : ""}`);
   return [
     DAILY_MARKER,
     `☀️ 좋은 아침이에요! 감자비서가 **${fmtDate(today)}** 오늘 일정을 알려 드려요.`,

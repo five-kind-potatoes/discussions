@@ -298,11 +298,12 @@ function projectItemToEvent(item, today) {
     if (!f.status && /^(확정|추정|미정)$/.test(val)) f.status = val;
   }
   const title = (item.content && item.content.title) || "";
-  if (!f.date || /완료|취소|done|closed/i.test(f.progress)) return null;
-  const ev = parseLine(`${f.date}${f.end ? ` ~ ${f.end}` : ""} ${title}`, today);
+  if (/완료|취소|done|closed/i.test(f.progress)) return null;
+  // 날짜 필드가 없으면 제목 속 날짜를 씀 (예: "기획리뷰 1차: 12/18(금)")
+  const ev = f.date ? parseLine(`${f.date}${f.end ? ` ~ ${f.end}` : ""} ${title}`, today) : parseLine(title, today);
   if (!ev) return null;
-  const status = /진행/.test(f.progress) && f.status !== "추정" ? "진행중" : f.status.replace(/\s/g, "");
-  return {
+  const status = /진행|in\s*progress/i.test(f.progress) && f.status !== "추정" ? "진행중" : f.status.replace(/\s/g, "");
+  return autoTag({
     ...ev,
     title: ev.title || title || "(제목 없음)",
     section: f.kind || "프로젝트",
@@ -310,7 +311,7 @@ function projectItemToEvent(item, today) {
     status,
     note: f.note,
     source: "project",
-  };
+  });
 }
 
 async function fetchProject(github, org, number, today, core) {

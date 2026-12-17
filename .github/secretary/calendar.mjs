@@ -1,7 +1,7 @@
 // 감자비서 6주 달력 그림 렌더러
 // 사용: node calendar.mjs <events.json> <출력.png>
 // - events.json: { today: "YYYY-MM-DD", events: [{ start, end, time, title, section, owner, status, note }] }
-// - 이번 주 월요일부터 6주를 그림. 여러 날 일정은 날마다 칸에 나눠 그림
+// - 이번 주 일요일부터 6주를 그림. 여러 날 일정은 날마다 칸에 나눠 그림
 // - 구분(마감·발표·제출 등)마다 색이 다르고, 추정 일정은 점선 테두리와 "?" 표시
 import fs from "node:fs";
 import path from "node:path";
@@ -13,7 +13,7 @@ const [, , input, output = "calendar.png"] = process.argv;
 const data = JSON.parse(fs.readFileSync(input, "utf8"));
 
 const DAY = 86400000;
-const WEEK = ["월", "화", "수", "목", "금", "토", "일"];
+const WEEK = ["일", "월", "화", "수", "목", "금", "토"];
 const toDate = (s) => new Date(`${String(s).slice(0, 10)}T00:00:00Z`);
 const key = (d) => d.toISOString().slice(0, 10);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -38,7 +38,7 @@ function kindOf(e) {
 }
 
 const today = toDate(data.today);
-const dow = (today.getUTCDay() + 6) % 7; // 월=0
+const dow = today.getUTCDay(); // 일=0
 const first = new Date(today.getTime() - dow * DAY);
 const days = Array.from({ length: 42 }, (_, i) => new Date(first.getTime() + i * DAY));
 const last = days[days.length - 1];
@@ -75,14 +75,14 @@ const cells = days
     const list = byDay.get(key(d));
     const isToday = key(d) === key(today);
     const past = d < today;
-    const w = (d.getUTCDay() + 6) % 7;
+    const w = d.getUTCDay(); // 일=0, 토=6
     const m = d.getUTCMonth();
     const label = m !== monthShown || d.getUTCDate() === 1 ? `${m + 1}/${d.getUTCDate()}` : `${d.getUTCDate()}`;
     monthShown = m;
     // 빨간 날은 공휴일·팀 휴일만 (개인 부재는 제외)
     const holiday = list.some((e) => /공휴일|휴일|휴무/.test(`${e.section || ""} ${e.title || ""}`));
     const more = list.length > MAX ? `<div class="more">+${list.length - MAX}개 더</div>` : "";
-    return `<div class="cell${isToday ? " today" : ""}${past ? " past" : ""}${w >= 5 || holiday ? " weekend" : ""}${w === 6 || holiday ? " sun" : ""}">
+    return `<div class="cell${isToday ? " today" : ""}${past ? " past" : ""}${w === 0 || w === 6 || holiday ? " weekend" : ""}${w === 0 || holiday ? " sun" : ""}">
       <div class="dn">${label}${isToday ? '<span class="tb">오늘</span>' : ""}</div>
       ${list.slice(0, MAX).map(chip).join("")}${more}</div>`;
   })
@@ -140,7 +140,7 @@ const html = `<!doctype html><html><head><meta charset="utf-8">
   <div class="sub">${fmt(first)} ~ ${fmt(last)} · 6주 일정 · 오늘은 ${fmt(today)}(${WEEK[dow]})</div></div>
 </header>
 <div class="grid">
-  ${WEEK.map((w, i) => `<div class="wh${i === 5 ? " sat" : ""}${i === 6 ? " sun" : ""}">${w}</div>`).join("")}
+  ${WEEK.map((w, i) => `<div class="wh${i === 6 ? " sat" : ""}${i === 0 ? " sun" : ""}">${w}</div>`).join("")}
   ${cells}
 </div>
 <footer>${legend}<span class="lg guess">? 추정</span><span class="lg live">진행 중</span>

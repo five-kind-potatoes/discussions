@@ -175,7 +175,7 @@ function row(e, today) {
   return `| ${when} | ${dday(e, today)} | ${sectionIcon(e.section, e.title)} ${esc(e.section)} | ${what} | ${esc(e.owner || "-")} |`;
 }
 
-function render({ events, recurring }, now = new Date()) {
+function render({ events, recurring }, now = new Date(), calendarUrl = "") {
   const today = kstToday(now);
   const list = upcoming(events, today);
   const tomorrow = new Date(today.getTime() + DAY_MS);
@@ -190,11 +190,13 @@ function render({ events, recurring }, now = new Date()) {
     `> 오늘은 **${fmtDate(today)}**이에요. 앞으로 ${HORIZON_DAYS}일 안의 일정 ${list.length}개를 정리했어요.` +
       (list.some((e) => e.status === "추정") ? " 🟠는 아직 확정되지 않은 일정이에요." : ""),
     "",
+    ...(calendarUrl ? [`![감자비서 팀 캘린더](${calendarUrl})`, ""] : []),
     "#### 🔔 오늘·내일",
     soon.length ? `${head}\n${soon.map((e) => row(e, today)).join("\n")}` : "오늘·내일은 잡힌 일정이 없어요. 집중하기 좋은 날이에요! 💪",
     "",
-    "#### 🗓 다가오는 일정",
+    ...(calendarUrl ? ["<details><summary>🗓 다가오는 일정 목록으로 보기</summary>", ""] : ["#### 🗓 다가오는 일정"]),
     later.length ? `${head}\n${later.map((e) => row(e, today)).join("\n")}` : "아직 없어요.",
+    ...(calendarUrl ? ["", "</details>"] : []),
   ];
   if (recurring.length) {
     lines.push("", "#### 🔁 반복 일정", ...recurring.map((r) => `- ${sectionIcon(r.section, r.text)} ${r.text} <sub>(${r.section})</sub>`));
@@ -357,6 +359,14 @@ async function run({ github, context, core }) {
   } while (after);
 
   const now = new Date();
+  const mode = process.env.SECRETARY_MODE || "all"; // collect: 일정만 모아 파일로 / post: 파일 일정으로 댓글만 / all: 둘 다
+  const file = process.env.SECRETARY_EVENTS_FILE || "/tmp/secretary-events.json";
+  if (mode === "post") {
+    const saved = JSON.parse(require("fs").readFileSync(file, "utf8"));
+    const revive = (e) => ({ ...e, start: new Date(e.start), end: new Date(e.end) });
+    return publish({ github, core, discussion, comments, now, daily,
+      data: { events: saved.events.map(revive), recurring: saved.recurring } });
+  }
   const data = collect(discussion, comments, kstToday(now));
   const projectNo = Number(process.env.SECRETARY_PROJECT || 0);
   if (projectNo) {
@@ -367,7 +377,16 @@ async function run({ github, context, core }) {
       core.warning(`프로젝트 보드를 읽지 못해 #1 일정만 씀: ${e.message}`);
     }
   }
-  const body = render(data, now);
+  if (mode === "collect") {
+    require("fs").writeFileSync(file, JSON.stringify({ today: kstToday(now).toISOString().slice(0, 10), ...data }));
+    core.info(`일정 ${data.events.length}개를 ${file}에 저장함`);
+    return;
+  }
+  return publish({ github, core, discussion, comments, now, daily, data });
+}
+
+async function publish({ github, core, discussion, comments, now, daily, data }) {
+  const body = render(data, now, process.env.SECRETARY_CALENDAR_URL || "");
   core.info(body);
 
   const addComment = (b, replyToId) =>

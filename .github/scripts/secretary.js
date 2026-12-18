@@ -385,6 +385,11 @@ async function run({ github, context, core, getOctokit }) {
   const now = new Date();
   const mode = process.env.SECRETARY_MODE || "all"; // collect: 일정만 모아 파일로 / post: 파일 일정으로 댓글만 / all: 둘 다
   const file = process.env.SECRETARY_EVENTS_FILE || "/tmp/secretary-events.json";
+  if (mode === "slack") {
+    const saved = JSON.parse(require("fs").readFileSync(file, "utf8"));
+    const revive = (e) => ({ ...e, start: new Date(e.start), end: new Date(e.end) });
+    return sendSlack({ core, now, data: { events: saved.events.map(revive), recurring: saved.recurring } });
+  }
   if (mode === "post") {
     const saved = JSON.parse(require("fs").readFileSync(file, "utf8"));
     const revive = (e) => ({ ...e, start: new Date(e.start), end: new Date(e.end) });
@@ -432,6 +437,69 @@ async function run({ github, context, core, getOctokit }) {
   return publish({ github, core, discussion, comments, now, daily, data });
 }
 
+// 슬랙 DM 브리핑: 오늘·내일·7일 안 일정 + 달력 그림
+function slackLine(e, today) {
+  const when = e.time ? `${fmtRange(e)} ${e.time}` : fmtRange(e);
+  const tag = e.status === "추정" ? " _(추정)_" : e.status === "진행중" ? " _(진행 중)_" : "";
+  const owner = e.owner ? ` · ${e.owner}` : "";
+  return `${sectionIcon(e.section, e.title)} *${dday(e, today)}* ${when}  ${e.title}${tag}${owner}`;
+}
+
+function renderSlack({ events }, now = new Date(), calendarUrl = "", briefingUrl = "") {
+  const today = kstToday(now);
+  const tomorrow = new Date(today.getTime() + DAY_MS);
+  const list = upcoming(events, today, 7);
+  const todays = list.filter((e) => e.start <= today);
+  const tmr = list.filter((e) => e.start > today && e.start <= tomorrow);
+  const week = list.filter((e) => e.start > tomorrow);
+  const sec = (title, items, empty) => ({
+    type: "section",
+    text: { type: "mrkdwn", text: `*${title}*\n${items.length ? items.map((e) => slackLine(e, today)).join("\n") : empty}` },
+  });
+  const blocks = [
+    { type: "header", text: { type: "plain_text", text: `🥔📅 감자비서 ${fmtDate(today)} 아침 브리핑`, emoji: true } },
+    sec("🔔 오늘", todays, "오늘은 잡힌 일정이 없어요. 집중하기 좋은 날이에요! 💪"),
+    sec("⏭ 내일", tmr, "없어요"),
+    sec("🗓 이번 주 남은 일정", week, "없어요"),
+  ];
+  if (calendarUrl) blocks.push({ type: "image", image_url: calendarUrl, alt_text: "감자비서 팀 캘린더" });
+  if (briefingUrl) {
+    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `<${briefingUrl}|전체 일정·달력 보기> · 일정 추가는 GitHub 디스커션 #1 댓글에 \`- 날짜 내용\`` }] });
+  }
+  const text = `감자비서 ${fmtDate(today)} 브리핑: 오늘 ${todays.length}개, 내일 ${tmr.length}개`;
+  return { text, blocks };
+}
+
+async function sendSlack({ core, data, now }) {
+  const token = process.env.SLACK_BOT_TOKEN;
+  const users = String(process.env.SLACK_DM_USERS || "").split(/[\s,]+/).filter(Boolean);
+  if (!token || !users.length) {
+    core.warning("SLACK_BOT_TOKEN 또는 SLACK_DM_USERS 시크릿이 없어 슬랙 DM을 건너뜀");
+    return;
+  }
+  const msg = renderSlack(data, now, process.env.SECRETARY_CALENDAR_URL || "", process.env.SECRETARY_BRIEFING_URL || "");
+  const call = async (method, body) => {
+    const r = await fetch(`https://slack.com/api/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    const j = await r.json();
+    if (!j.ok) throw new Error(`${method}: ${j.error}`);
+    return j;
+  };
+  for (const user of users) {
+    try {
+      // 사용자 ID(U…)로 DM 채널을 열어 보냄
+      const im = await call("conversations.open", { users: user });
+      await call("chat.postMessage", { channel: im.channel.id, text: msg.text, blocks: msg.blocks, unfurl_links: false });
+      core.info(`슬랙 DM 보냄: ${user}`);
+    } catch (e) {
+      core.warning(`슬랙 DM 실패(${user}): ${e.message}`);
+    }
+  }
+}
+
 async function publish({ github, core, discussion, comments, now, daily, data }) {
   const body = render(data, now, process.env.SECRETARY_CALENDAR_URL || "");
   core.info(body);
@@ -474,4 +542,4 @@ async function publish({ github, core, discussion, comments, now, daily, data })
   }
 }
 
-module.exports = { run, projectItemToEvent, fieldRole, parseText, parseLine, render, renderDaily, collect, kstToday, upcoming };
+module.exports = { run, renderSlack, projectItemToEvent, fieldRole, parseText, parseLine, render, renderDaily, collect, kstToday, upcoming };

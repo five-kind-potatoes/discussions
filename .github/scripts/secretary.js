@@ -129,6 +129,8 @@ function parseText(body, { source = "", today, defaultSection = "일정", itemsO
     if (itemsOnly && !it) continue; // 다른 디스커션은 "- " 목록 줄만 일정으로 봄 (본문 속 날짜 언급은 무시)
     const line = (it ? it[2] : raw).replace(/[*_`]/g, "").trim();
     if (!line) continue;
+    // 다른 디스커션은 날짜로 시작하는 줄만 봄 ("- 12/20 회의"는 O, "- 발표 장소: 12/20 …"처럼 설명 속 날짜는 X)
+    if (itemsOnly && !new RegExp(`^${DATE_SRC}`).test(line)) continue;
     const done = !!(it && it[1] && it[1].toLowerCase() === "x");
     const ev = parseLine(line, today);
     if (ev) {

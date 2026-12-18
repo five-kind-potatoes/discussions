@@ -542,7 +542,38 @@ function renderSlack({ events }, now = new Date(), calendarUrl = "", briefingUrl
   return { text, blocks };
 }
 
+// 워크플로 빌더 웹후크용 평문 브리핑 (변수 4개: title, today, week, link)
+function renderWorkflow({ events }, now = new Date(), calendarUrl = "", briefingUrl = "") {
+  const today = kstToday(now);
+  const tomorrow = new Date(today.getTime() + DAY_MS);
+  const list = upcoming(events, today, 7);
+  const lines = (arr, empty) => (arr.length ? arr.map((e) => slackLine(e, today)).join("\n") : empty);
+  return {
+    title: `🥔📅 감자비서 ${fmtDate(today)} 아침 브리핑`,
+    today: lines(list.filter((e) => e.start <= today), "오늘은 잡힌 일정이 없어요. 집중하기 좋은 날이에요! 💪"),
+    tomorrow: lines(list.filter((e) => e.start > today && e.start <= tomorrow), "없어요"),
+    week: lines(list.filter((e) => e.start > tomorrow), "없어요"),
+    link: [briefingUrl && `전체 일정: ${briefingUrl}`, calendarUrl && `달력 그림: ${calendarUrl}`].filter(Boolean).join("\n") || "-",
+  };
+}
+
+// 앱 설치가 막힌 워크스페이스용: 워크플로 빌더 "웹후크로 시작" 주소로 보내면 워크플로가 DM을 보냄
+async function sendWorkflow({ core, data, now }) {
+  const url = process.env.SLACK_WORKFLOW_WEBHOOK;
+  if (!url) return;
+  const body = renderWorkflow(data, now, process.env.SECRETARY_CALENDAR_URL || "", process.env.SECRETARY_BRIEFING_URL || "");
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (r.ok) core.info("슬랙 워크플로 웹후크 보냄");
+  else core.warning(`슬랙 워크플로 웹후크 실패: ${r.status} ${await r.text()}`);
+}
+
 async function sendSlack({ core, data, now }) {
+  try {
+    await sendWorkflow({ core, data, now });
+  } catch (e) {
+    core.warning(`슬랙 워크플로 웹후크 실패: ${e.message}`);
+  }
+  if (!process.env.SLACK_BOT_TOKEN && process.env.SLACK_WORKFLOW_WEBHOOK) return;
   const token = process.env.SLACK_BOT_TOKEN;
   const users = String(process.env.SLACK_DM_USERS || "").split(/[\s,]+/).filter(Boolean);
   if (!token || !users.length) {
@@ -560,14 +591,30 @@ async function sendSlack({ core, data, now }) {
     if (!j.ok) throw new Error(`${method}: ${j.error}`);
     return j;
   };
-  for (const user of users) {
+  // 이메일은 users.lookupByEmail(권한 users:read.email)로 U… ID로 바꿈
+  const lookup = async (email) => {
+    const r = await fetch(`https://slack.com/api/users.lookupByEmail?email=${encodeURIComponent(email)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const j = await r.json();
+    if (!j.ok) throw new Error(`users.lookupByEmail: ${j.error}`);
+    return j.user.id;
+  };
+  const seen = new Set();
+  for (const [i, entry] of users.entries()) {
+    const label = `${i + 1}번째`; // 공개 로그에 이메일이 남지 않게 순번만 적음
     try {
-      // 사용자 ID(U…)로 DM 채널을 열어 보냄
+      const user = entry.includes("@") ? await lookup(entry) : entry;
+      if (seen.has(user)) {
+        core.info(`슬랙 DM 건너뜀(${label}): 앞 사람과 같은 계정`);
+        continue;
+      }
+      seen.add(user);
       const im = await call("conversations.open", { users: user });
       await call("chat.postMessage", { channel: im.channel.id, text: msg.text, blocks: msg.blocks, unfurl_links: false });
-      core.info(`슬랙 DM 보냄: ${user}`);
+      core.info(`슬랙 DM 보냄(${label})`);
     } catch (e) {
-      core.warning(`슬랙 DM 실패(${user}): ${e.message}`);
+      core.warning(`슬랙 DM 실패(${label}): ${e.message}`);
     }
   }
 }
@@ -614,4 +661,4 @@ async function publish({ github, core, discussion, comments, now, daily, data })
   }
 }
 
-module.exports = { scanDiscussions, noteFound, dedupe, run, renderSlack, projectItemToEvent, fieldRole, parseText, parseLine, render, renderDaily, collect, kstToday, upcoming };
+module.exports = { renderWorkflow, scanDiscussions, noteFound, dedupe, run, renderSlack, projectItemToEvent, fieldRole, parseText, parseLine, render, renderDaily, collect, kstToday, upcoming };

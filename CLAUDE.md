@@ -79,7 +79,7 @@
 | `late-fee.yml` | #4에 댓글이 추가·수정·삭제되면 봇의 정산 댓글 1개를 고쳐 개인별 금액·총계를 갱신함 (Claude 미사용, 비용 없음) |
 | `claude-discussion.yml` | Q&A·질문 카테고리 새 글, 회의록·코어타임 새 글(피드백), 또는 `@claude` 멘션 댓글에 Claude가 potato-helper 계정으로 답글을 담 |
 | `claude.yml` | 이슈·PR에서 `@claude` 멘션 시 문서 작성·정리 등 작업을 수행함 |
-| `secretary.yml` + `scripts/secretary.js` | 감자비서. 조직 프로젝트 보드(#1) 항목, `.github/secretary/schedule.md`, #1(팀원 일정 공유) 본문·댓글의 `- 날짜 내용` 줄을 모아 6주 달력 그림(secretary-calendar 브랜치)과 브리핑 댓글 1개(달력·오늘·내일·다가오는 일정)를 고쳐 씀. 매일 08:30 KST에 갱신하고 오늘 일정이 있으면 답글로 알림. 10:00 KST에는 슬랙 DM으로 오늘·내일·이번 주 일정을 보냄(시크릿 SLACK_BOT_TOKEN, SLACK_DM_USERS=멤버 ID 또는 슬랙 이메일을 쉼표로 구분. 이메일은 앱 권한 users:read·users:read.email 필요). 보드는 3시간마다 다시 읽음 (Claude 미사용, 비용 없음) |
+| `secretary.yml` + `scripts/secretary.js` | 감자비서. 조직 프로젝트 보드(#1) 항목, `.github/secretary/schedule.md`, #1(팀원 일정 공유) 본문·댓글의 `- 날짜 내용` 줄을 모아 6주 달력 그림(secretary-calendar 브랜치)과 브리핑 댓글 1개(달력·오늘·내일·다가오는 일정)를 고쳐 씀. 매일 08:30 KST에 갱신하고 오늘 일정이 있으면 답글로 알림. 10:00 KST에는 슬랙 DM으로 오늘·내일·이번 주 일정을 보냄(시크릿 SLACK_BOT_TOKEN, SLACK_DM_USERS=멤버 ID 또는 슬랙 이메일을 쉼표로 구분. 이메일은 앱 권한 users:read·users:read.email 필요. 앱 설치가 막힌 워크스페이스는 워크플로 빌더 웹후크 주소를 SLACK_WORKFLOW_WEBHOOK에 넣으면 변수 title·today·tomorrow·week·link로 보냄). 보드는 3시간마다 다시 읽음 (Claude 미사용, 비용 없음) |
 | `rules-image.yml` | #3(TEAM 목표 & RULE) 본문이 바뀌면 규칙 그림을 다시 그려 #3 댓글 이미지를 교체함 (Claude 미사용) |
 
 ## 지각비 기록 형식

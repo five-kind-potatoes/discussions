@@ -488,14 +488,30 @@ async function sendSlack({ core, data, now }) {
     if (!j.ok) throw new Error(`${method}: ${j.error}`);
     return j;
   };
-  for (const user of users) {
+  // 이메일은 users.lookupByEmail(권한 users:read.email)로 U… ID로 바꿈
+  const lookup = async (email) => {
+    const r = await fetch(`https://slack.com/api/users.lookupByEmail?email=${encodeURIComponent(email)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const j = await r.json();
+    if (!j.ok) throw new Error(`users.lookupByEmail: ${j.error}`);
+    return j.user.id;
+  };
+  const seen = new Set();
+  for (const [i, entry] of users.entries()) {
+    const label = `${i + 1}번째`; // 공개 로그에 이메일이 남지 않게 순번만 적음
     try {
-      // 사용자 ID(U…)로 DM 채널을 열어 보냄
+      const user = entry.includes("@") ? await lookup(entry) : entry;
+      if (seen.has(user)) {
+        core.info(`슬랙 DM 건너뜀(${label}): 앞 사람과 같은 계정`);
+        continue;
+      }
+      seen.add(user);
       const im = await call("conversations.open", { users: user });
       await call("chat.postMessage", { channel: im.channel.id, text: msg.text, blocks: msg.blocks, unfurl_links: false });
-      core.info(`슬랙 DM 보냄: ${user}`);
+      core.info(`슬랙 DM 보냄(${label})`);
     } catch (e) {
-      core.warning(`슬랙 DM 실패(${user}): ${e.message}`);
+      core.warning(`슬랙 DM 실패(${label}): ${e.message}`);
     }
   }
 }

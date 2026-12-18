@@ -488,6 +488,10 @@ async function sendSlack({ core, data, now }) {
     if (!j.ok) throw new Error(`${method}: ${j.error}`);
     return j;
   };
+  try {
+    const a = await call("auth.test", {});
+    core.info(`슬랙 진단: 봇이 설치된 워크스페이스 team=${a.team} team_id=${a.team_id} enterprise=${a.enterprise_id || "-"} bot_user=${a.user_id}`);
+  } catch (e) { core.warning(`슬랙 진단 실패: ${e.message}`); }
   for (const user of users) {
     try {
       // 사용자 ID(U…)로 DM 채널을 열어 보냄

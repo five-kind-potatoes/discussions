@@ -8,6 +8,9 @@
 
 const MARKER = "<!-- potato-secretary -->";
 const DAILY_MARKER = "<!-- potato-secretary-daily -->";
+const FOUND_MARKER = "<!-- potato-secretary-found -->";
+// 일정을 찾지 않는 디스커션: #1은 따로 읽고, #4(지각비)는 뺌
+const SKIP_SCAN = (process.env.SECRETARY_SKIP_SCAN || "1,4").split(/\s*,\s*/).map(Number);
 const DAY_MS = 24 * 3600 * 1000;
 const WEEK = ["일", "월", "화", "수", "목", "금", "토"];
 const HORIZON_DAYS = Number(process.env.SECRETARY_HORIZON_DAYS || 45);
@@ -112,7 +115,7 @@ function autoTag(ev) {
 }
 
 // 마크다운 텍스트에서 일정·반복 일정 추출
-function parseText(body, { source = "", today, defaultSection = "일정" } = {}) {
+function parseText(body, { source = "", today, defaultSection = "일정", itemsOnly = false } = {}) {
   const events = [];
   const recurring = [];
   let section = defaultSection;
@@ -123,12 +126,13 @@ function parseText(body, { source = "", today, defaultSection = "일정" } = {})
       continue;
     }
     const it = raw.match(ITEM_RE);
+    if (itemsOnly && !it) continue; // 다른 디스커션은 "- " 목록 줄만 일정으로 봄 (본문 속 날짜 언급은 무시)
     const line = (it ? it[2] : raw).replace(/[*_`]/g, "").trim();
     if (!line) continue;
     const done = !!(it && it[1] && it[1].toLowerCase() === "x");
     const ev = parseLine(line, today);
     if (ev) {
-      if (!done) events.push(autoTag({ ...ev, title: ev.title || section, section: ev.kind || section, source }));
+      if (!done) events.push(autoTag({ ...ev, title: ev.title || section, section: ev.kind || (itemsOnly ? "일정" : section), source }));
     } else if (it && /매\s*(?:주|일|월)|매주|격주|평일|주말/.test(line)) {
       recurring.push({ text: line, section, source });
     }
@@ -266,6 +270,63 @@ function collect(discussion, comments, today) {
   return all;
 }
 
+// 다른 디스커션(최근 수정 순 50개)의 본문·댓글에서 "- 날짜 내용" 목록 줄을 찾음
+async function scanDiscussions(github, owner, repo, today, core) {
+  const res = await github.graphql(`query($owner:String!,$repo:String!){
+    repository(owner:$owner,name:$repo){
+      discussions(first:50, orderBy:{field:UPDATED_AT, direction:DESC}){
+        nodes{ number title url body author{login}
+          comments(first:50){ nodes{ body isMinimized author{login} } } }
+      }
+    }
+  }`, { owner, repo });
+  const events = [];
+  for (const d of res.repository.discussions.nodes) {
+    if (SKIP_SCAN.includes(d.number)) continue;
+    const opt = { source: `#${d.number}`, today, defaultSection: d.title, itemsOnly: true };
+    const found = [];
+    if (!(d.author && d.author.login.endsWith("[bot]"))) found.push(...parseText(d.body, opt).events);
+    for (const c of d.comments.nodes) {
+      const b = String(c.body || "");
+      if (c.isMinimized || !c.author || c.author.login.endsWith("[bot]") || b.includes("<!-- potato-")) continue;
+      found.push(...parseText(b, opt).events);
+    }
+    for (const e of found) e.url = d.url;
+    events.push(...found);
+  }
+  core.info(`다른 디스커션에서 일정 ${events.length}개 찾음`);
+  return events;
+}
+
+// 같은 날짜·같은 내용(공백·기호 무시)이면 하나만 남김 (먼저 읽은 쪽 우선: #1 → schedule.md → 보드 → 다른 디스커션)
+function dedupe(events) {
+  const seen = new Set();
+  const key = (e) => `${new Date(e.start).toISOString().slice(0, 10)}|${String(e.title).replace(/[\s\p{P}\p{S}]/gu, "").toLowerCase()}`;
+  return events.filter((e) => (seen.has(key(e)) ? false : (seen.add(key(e)), true)));
+}
+
+// 새 글·댓글에서 찾은 일정을 그 디스커션에 답글 1개로 알려 줌 (글이 바뀌면 같은 답글을 고쳐 씀)
+async function noteFound({ github, core, context, events, today }) {
+  const d = context.payload && context.payload.discussion;
+  if (!d || SKIP_SCAN.includes(d.number)) return;
+  const mine = events.filter((e) => e.source === `#${d.number}` && e.end >= today);
+  const res = await github.graphql(`query($id:ID!){ node(id:$id){ ... on Discussion { comments(first:100){ nodes{ id body } } } } }`, { id: d.node_id });
+  const existing = res.node.comments.nodes.find((c) => String(c.body || "").includes(FOUND_MARKER));
+  if (!mine.length && !existing) return;
+  const list = mine.map((e) => `- ${fmtRange(e)}${e.time ? ` ${e.time}` : ""} · ${sectionIcon(e.section, e.title)} ${e.title}${e.owner ? ` · @${e.owner}` : ""}${e.status === "추정" ? " (추정)" : ""}`);
+  const briefing = `https://github.com/orgs/${context.repo.owner}/discussions/${process.env.SECRETARY_DISCUSSION || 1}`;
+  const body = mine.length
+    ? `${FOUND_MARKER}\n🥔📅 이 글에서 일정 ${mine.length}개를 찾아 감자비서 달력에 넣었어요.\n\n${list.join("\n")}\n\n잘못 들어갔으면 글의 줄을 고치거나 \`- [x]\`로 체크하면 빠져요. 전체 일정은 [감자비서 브리핑](${briefing})에서 볼 수 있어요.`
+    : `${FOUND_MARKER}\n🥔📅 이 글에는 이제 달력에 넣을 일정이 없어요.`;
+  if (existing) {
+    if (existing.body.trim() === body.trim()) return;
+    await github.graphql(`mutation($id:ID!,$body:String!){ updateDiscussionComment(input:{commentId:$id, body:$body}){ comment{ id } } }`, { id: existing.id, body });
+  } else {
+    await github.graphql(`mutation($id:ID!,$body:String!){ addDiscussionComment(input:{discussionId:$id, body:$body}){ comment{ id } } }`, { id: d.node_id, body });
+  }
+  core.info(`#${d.number}에 찾은 일정 ${mine.length}개 알림`);
+}
+
 // 조직 Projects(v2) 보드 항목 → 일정
 // 필드 이름으로 역할을 찾음: 날짜형 필드(또는 "날짜"·"일자"), "구분", "담당", "상태"/Status, "확정"/"추정", "비고"/"메모"
 // 상태가 완료·취소인 항목, 날짜가 없는 항목은 뺌
@@ -393,6 +454,11 @@ async function run({ github, context, core, getOctokit }) {
   if (mode === "post") {
     const saved = JSON.parse(require("fs").readFileSync(file, "utf8"));
     const revive = (e) => ({ ...e, start: new Date(e.start), end: new Date(e.end) });
+    try {
+      await noteFound({ github, core, context, events: saved.events.map(revive), today: kstToday(now) });
+    } catch (e) {
+      core.warning(`찾은 일정 답글을 못 담: ${e.message}`);
+    }
     return publish({ github, core, discussion, comments, now, daily,
       data: { events: saved.events.map(revive), recurring: saved.recurring } });
   }
@@ -429,6 +495,12 @@ async function run({ github, context, core, getOctokit }) {
       }
     }
   }
+  try {
+    data.events.push(...(await scanDiscussions(github, owner, repo, kstToday(now), core)));
+  } catch (e) {
+    core.warning(`다른 디스커션을 읽지 못함: ${e.message}`);
+  }
+  data.events = dedupe(data.events);
   if (mode === "collect") {
     require("fs").writeFileSync(file, JSON.stringify({ today: kstToday(now).toISOString().slice(0, 10), ...data }));
     core.info(`일정 ${data.events.length}개를 ${file}에 저장함`);
@@ -589,4 +661,4 @@ async function publish({ github, core, discussion, comments, now, daily, data })
   }
 }
 
-module.exports = { renderWorkflow, run, renderSlack, projectItemToEvent, fieldRole, parseText, parseLine, render, renderDaily, collect, kstToday, upcoming };
+module.exports = { renderWorkflow, scanDiscussions, noteFound, dedupe, run, renderSlack, projectItemToEvent, fieldRole, parseText, parseLine, render, renderDaily, collect, kstToday, upcoming };

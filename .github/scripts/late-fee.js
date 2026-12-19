@@ -2,10 +2,14 @@
 // - 최상위 댓글만 집계함 (답글·정산 댓글은 제외함)
 // - 정산 댓글은 1개만 두고, 댓글이 추가·수정·삭제될 때마다 그 댓글을 고쳐 씀
 // - "이름: 1000원" 형식 줄을 우선 인식함. 없으면 "1000원"만 찾아 작성자 계정으로 집계함
+// - 이름 줄 아래 날짜 줄("- 12/19(토) 스크럼 지각")은 1건당 FEE_PER_DATE원으로 셈
+//   날짜만 추가하고 금액을 안 고친 경우를 위해, 적힌 금액과 날짜 건수 금액 중 큰 쪽을 씀
 
 const LINE_RE = /^[\s>#*\-]*\**\s*([^:：\n*]+?)\s*\**\s*[:：]\s*\**\s*([\d,]+)\s*원/;
 const MARKER = "<!-- late-fee-settlement -->";
 const AMOUNT_RE = /([\d,]+)\s*원/;
+const DATE_RE = /^\s*[-*•]\s*.*?\d{1,2}\s*[/.월]\s*\d{1,2}/;
+const FEE_PER_DATE = Number(process.env.LATE_FEE_PER_DATE || 1000);
 
 function toNumber(text) {
   return Number(String(text).replace(/,/g, ""));
@@ -13,20 +17,45 @@ function toNumber(text) {
 
 function parseComment(body, authorLogin) {
   const entries = [];
+  let current = null;
+  let looseDates = 0;
   for (const line of String(body || "").split(/\r?\n/)) {
     const m = line.match(LINE_RE);
-    if (m) entries.push({ name: m[1].trim(), amount: toNumber(m[2]) });
+    if (m) {
+      current = { name: m[1].trim(), written: toNumber(m[2]), dates: 0 };
+      entries.push(current);
+    } else if (DATE_RE.test(line)) {
+      if (current) current.dates += 1;
+      else looseDates += 1;
+    }
   }
   if (entries.length === 0) {
     const m = String(body || "").match(AMOUNT_RE);
-    if (m) entries.push({ name: authorLogin || "알 수 없음", amount: toNumber(m[1]) });
+    if (m || looseDates) {
+      entries.push({
+        name: authorLogin || "알 수 없음",
+        written: m ? toNumber(m[1]) : 0,
+        dates: looseDates,
+      });
+    }
   }
-  return entries.filter((e) => Number.isFinite(e.amount) && e.amount > 0);
+  return entries
+    .map((e) => {
+      const byDates = e.dates * FEE_PER_DATE;
+      const written = Number.isFinite(e.written) ? e.written : 0;
+      return {
+        name: e.name,
+        amount: Math.max(written, byDates),
+        corrected: byDates > written,
+      };
+    })
+    .filter((e) => e.amount > 0);
 }
 
 function settle(comments) {
   const people = new Map();
   let unparsed = 0;
+  const corrected = new Set();
   for (const c of comments) {
     if (c.replyTo || c.isMinimized) continue;
     if (String(c.body || "").includes(MARKER)) continue;
@@ -37,6 +66,7 @@ function settle(comments) {
       continue;
     }
     for (const e of entries) {
+      if (e.corrected) corrected.add(e.name);
       const p = people.get(e.name) || { name: e.name, count: 0, amount: 0 };
       p.count += 1;
       p.amount += e.amount;
@@ -47,14 +77,14 @@ function settle(comments) {
     (a, b) => b.amount - a.amount || a.name.localeCompare(b.name, "ko"),
   );
   const total = rows.reduce((s, r) => s + r.amount, 0);
-  return { rows, total, unparsed };
+  return { rows, total, unparsed, corrected: [...corrected] };
 }
 
 function won(n) {
   return `${n.toLocaleString("ko-KR")}원`;
 }
 
-function render({ rows, total, unparsed }, now = new Date()) {
+function render({ rows, total, unparsed, corrected = [] }, now = new Date()) {
   const kst = new Date(now.getTime() + 9 * 3600 * 1000)
     .toISOString()
     .replace("T", " ")
@@ -70,6 +100,9 @@ function render({ rows, total, unparsed }, now = new Date()) {
     "",
     `<sub>${kst} KST 기준 자동 정산임. 이 댓글은 봇이 계속 고쳐 씀. "이름: 1000원" 형식으로 적어야 정확히 집계됨.` +
       (unparsed ? ` 금액을 찾지 못한 댓글 ${unparsed}개는 제외함.` : "") +
+      (corrected.length
+        ? ` 날짜 줄 수가 적힌 금액보다 많아 날짜 기준(1건 ${won(FEE_PER_DATE)})으로 셈: ${corrected.join(", ")}.`
+        : "") +
       "</sub>",
   ];
   return lines.join("\n");

@@ -1,0 +1,24 @@
+name: 새 디스커션 링크를 디스코드에 올리기
+
+# 새 디스커션이 올라오면 디스코드 #디스커션 채널에 링크만 보냄 (시크릿 DISCORD_DISCUSSION_WEBHOOK)
+on:
+  discussion:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "직접 올릴 디스커션 링크"
+        required: true
+
+permissions: {}
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          WEBHOOK: ${{ secrets.DISCORD_DISCUSSION_WEBHOOK }}
+          URL: ${{ github.event.discussion.html_url || inputs.url }}
+        run: |
+          jq -n --arg url "$URL" '{content: $url, allowed_mentions: {parse: []}}' |
+            curl -sS --fail -o /dev/null -H 'Content-Type: application/json' --data-binary @- "$WEBHOOK"

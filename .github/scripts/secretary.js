@@ -462,7 +462,7 @@ async function run({ github, context, core, getOctokit }) {
       core.warning(`찾은 일정 답글을 못 담: ${e.message}`);
     }
     return publish({ github, core, discussion, comments, now, daily,
-      data: { events: saved.events.map(revive), recurring: saved.recurring } });
+      data: { events: saved.events.map(revive), recurring: saved.recurring, partial: saved.partial } });
   }
   const data = collect(discussion, comments, kstToday(now));
   // 리포의 일정 파일(.github/secretary/schedule.md)도 함께 읽음
@@ -475,6 +475,7 @@ async function run({ github, context, core, getOctokit }) {
       core.info(`일정 파일에서 ${r.events.length}개 읽음`);
     }
   } catch (e) {
+    data.partial = true;
     core.warning(`일정 파일을 읽지 못함: ${e.message}`);
   }
   const projectNo = Number(process.env.SECRETARY_PROJECT || 0);
@@ -485,6 +486,7 @@ async function run({ github, context, core, getOctokit }) {
       data.events.push(...(await fetchProject(pg, process.env.SECRETARY_ORG || owner, projectNo, kstToday(now), core)));
     } catch (e) {
       // 앱에 조직 Projects 읽기 권한이 없으면 #1 일정만으로 브리핑함
+      data.partial = true;
       core.warning(`프로젝트 보드를 읽지 못해 #1 일정만 씀: ${e.message}`);
       // 진단: 이 토큰으로 보이는 조직 프로젝트 목록을 남김 (번호가 다르거나 권한이 없을 때 원인 파악용)
       try {
@@ -500,6 +502,7 @@ async function run({ github, context, core, getOctokit }) {
   try {
     data.events.push(...(await scanDiscussions(github, owner, repo, kstToday(now), core)));
   } catch (e) {
+    data.partial = true;
     core.warning(`다른 디스커션을 읽지 못함: ${e.message}`);
   }
   data.events = dedupe(data.events);
@@ -621,8 +624,106 @@ async function sendSlack({ core, data, now }) {
   }
 }
 
+// 디스코드 #공지사항: 오늘 멘토링 공지와 변경 알림 (시크릿 DISCORD_NOTICE_WEBHOOK 필요)
+// 무엇을 알렸는지는 브리핑 댓글 끝의 숨은 표시(potato-discord)에 남겨 다음 실행 때 비교함
+const DISCORD_FROM = "08:00"; // 이 시각(KST) 전에는 보내지 않음
+const DISCORD_MARK_RE = /<!-- potato-discord (\S+) -->/;
+
+function readDiscordMark(body) {
+  const m = String(body || "").match(DISCORD_MARK_RE);
+  if (!m) return null;
+  try {
+    return JSON.parse(decodeURIComponent(m[1]));
+  } catch {
+    return null;
+  }
+}
+const writeDiscordMark = (mark) => (mark ? `\n<!-- potato-discord ${encodeURIComponent(JSON.stringify(mark))} -->` : "");
+
+// 멘토 미팅·면담·커피챗만 고르고 "멘토링 일지 제출" 같은 할 일은 뺌. 같은 시각은 같은 자리로 봄
+function mentoringToday(events, today) {
+  const seen = new Set();
+  return upcoming(events, today, 0)
+    .filter((e) => +e.start === +today)
+    .filter((e) => /멘토링|커피챗|멘토.*(미팅|면담|상담|회의|만남)/.test(e.title))
+    .filter((e) => !/일지|자료|장표|제출|작성|업로드|발송|마감|매칭|준비|정리|사전 공유/.test(e.title.replace(/\([^)]*\)/g, "")))
+    .map((e) => ({ time: e.time, text: `${e.title.replace(/【[^】]*】/g, "").trim()}${e.status === "추정" ? " (추정)" : ""}` }))
+    .filter((i) => !i.time || (!seen.has(i.time) && seen.add(i.time)));
+}
+
+// 보낼 글(post)·고칠 공지(edit)·다음에 비교할 일정(items)을 정함. 할 일이 없으면 null
+function planDiscord({ events, partial }, saved, now) {
+  const today = kstToday(now);
+  const date = today.toISOString().slice(0, 10);
+  const clock = new Date(now.getTime() + 9 * 3600 * 1000).toISOString().slice(11, 16);
+  if (clock < DISCORD_FROM) return null;
+  const past = (i) => !!i.time && i.time <= clock;
+  const line = (i) => `${i.time ? `${i.time} ` : ""}${i.text}`;
+  const notice = (list) => `📢 오늘 멘토링이 있습니다.\n${list.map((i) => `${fmtDate(today)} ${line(i)}`).join("\n")}`;
+  const current = mentoringToday(events, today);
+
+  if (!saved || saved.date !== date) {
+    return current.some((i) => !past(i)) ? { date, items: current, post: notice(current) } : null;
+  }
+  const has = (list, i) => list.some((x) => line(x) === line(i));
+  const fresh = current.filter((i) => !has(saved.items, i));
+  const missing = saved.items.filter((i) => !has(current, i));
+  // 끝난 일정은 줄을 지우거나 체크하는 규칙이라, 시각이 지났거나 시각이 없는 줄이 사라진 것은 취소로 보지 않음
+  // 일정을 일부만 읽었을 때도 멀쩡한 일정이 취소된 것처럼 보이므로 뺌
+  const removed = partial ? [] : missing.filter((i) => (i.time ? !past(i) : fresh.length > 0));
+  // 이미 지난 시각의 새 줄은 다른 일정을 대신할 때만 알림 (늦게 적은 기록은 알리지 않음)
+  const added = removed.length ? fresh : fresh.filter((i) => !past(i));
+  if (!added.length && !removed.length) return null;
+  const items = [...current, ...missing.filter((i) => !removed.includes(i))];
+  const lines = (list) => list.map(line).join(", ");
+  let post = `📢 오늘 멘토링이 새로 잡혔습니다.\n${lines(added)}`;
+  if (removed.length) {
+    post = added.length
+      ? `🔄 오늘 멘토링 일정이 바뀌었습니다.\n이전: ${lines(removed)}\n변경: ${lines(added)}`
+      : `❌ 오늘 멘토링이 취소되거나 다른 날로 옮겨졌습니다.\n${lines(removed)}`;
+  }
+  const edit = items.length ? notice(items) : `📢 오늘 멘토링은 취소되거나 다른 날로 옮겨졌습니다.\n~~${lines(removed)}~~`;
+  return { date, items, post, edit };
+}
+
+async function notifyDiscord({ core, data, now, saved }) {
+  const url = process.env.DISCORD_NOTICE_WEBHOOK;
+  if (!url) return saved;
+  if (data.partial) core.warning("일정을 일부만 읽어 디스코드 취소 알림은 건너뜀");
+  try {
+    const plan = planDiscord(data, saved, now);
+    if (!plan) return saved;
+    const send = async (method, path, content) => {
+      const r = await fetch(`${url}${path}`, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: content.slice(0, 2000), allowed_mentions: { parse: [] } }),
+      });
+      if (!r.ok) throw new Error(`디스코드 ${method} ${r.status}`);
+      return r.json();
+    };
+    const sent = await send("POST", "?wait=true", plan.post);
+    let id = sent.id;
+    if (plan.edit) {
+      id = saved.id;
+      try {
+        await send("PATCH", `/messages/${id}`, plan.edit);
+      } catch (e) {
+        core.warning(`아침 공지를 못 고침: ${e.message}`);
+      }
+    }
+    core.info("디스코드 멘토링 공지 보냄");
+    return { date: plan.date, id, items: plan.items };
+  } catch (e) {
+    core.warning(`디스코드 공지 실패: ${e.message}`);
+    return saved;
+  }
+}
+
 async function publish({ github, core, discussion, comments, now, daily, data }) {
-  const body = render(data, now, process.env.SECRETARY_CALENDAR_URL || "");
+  let existing = comments.filter((c) => !c.replyTo && String(c.body || "").includes(MARKER)).pop();
+  const mark = await notifyDiscord({ core, data, now, saved: readDiscordMark(existing && existing.body) });
+  const body = render(data, now, process.env.SECRETARY_CALENDAR_URL || "") + writeDiscordMark(mark);
   core.info(body);
 
   const addComment = (b, replyToId) =>
@@ -633,7 +734,6 @@ async function publish({ github, core, discussion, comments, now, daily, data })
       { id: discussion.id, body: b, reply: replyToId || null },
     );
 
-  let existing = comments.filter((c) => !c.replyTo && String(c.body || "").includes(MARKER)).pop();
   let statusId = existing && existing.id;
   if (!existing) {
     statusId = (await addComment(body)).addDiscussionComment.comment.id;
@@ -663,4 +763,4 @@ async function publish({ github, core, discussion, comments, now, daily, data })
   }
 }
 
-module.exports = { renderWorkflow, scanDiscussions, noteFound, dedupe, run, renderSlack, projectItemToEvent, fieldRole, parseText, parseLine, render, renderDaily, collect, kstToday, upcoming };
+module.exports = { planDiscord, readDiscordMark, writeDiscordMark, renderWorkflow, scanDiscussions, noteFound, dedupe, run, renderSlack, projectItemToEvent, fieldRole, parseText, parseLine, render, renderDaily, collect, kstToday, upcoming };
